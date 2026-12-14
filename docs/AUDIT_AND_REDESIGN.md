@@ -39,7 +39,7 @@ Severity: CRITICAL = wrong data or an unsafe action on live equipment is plausib
 | F9 | MAJOR | Modbus | One request per signal (no block reads). With N signals there are N round trips per poll, which loads devices and serial links badly. | FACT: `read_signal` | Planner implemented natively; wiring into the adapter is P2 |
 | F10 | MAJOR | Discovery | No network or unit-ID discovery and no device identification (FC43/14, MMS Identify). | FACT | **Native read-only, rate-limited port check, unit-ID probe and FC43 identification added** |
 | F11 | MAJOR | PLC | The scan loop uses `time.time()` (wall clock), relative sleeps (drift) and `Event.wait` (timer-tick quantisation on Windows). There is no jitter or overrun measurement. | FACT (code); INFERENCE (Windows quantisation) | **Improved:** monotonic clock, absolute deadlines, overrun and jitter counters. See `PLC_CYCLE_TIMING.md` for the 10 ms feasibility assessment. |
-| F12 | MAJOR | Safety | No global write policy. Writes and controls to live devices are available everywhere (UI, scripts, PLC runtime) with no read-only mode. | INFERENCE | Decision requested (see §4) |
+| F12 | MAJOR | Safety | No global write policy. Writes and controls to live devices are available everywhere (UI, scripts, PLC runtime) with no read-only mode. | INFERENCE | Decided: no change (see §4) |
 | F13 | MINOR | Modbus | The `ModbusEndianness` label "Little-endian (CDAB)" is misleading: CDAB is word-swapped big-endian. True little-endian is DCBA. Strings were also word-reversed under word-swap orders. | FACT: `register_mapping.py` | Native codec defines this explicitly; Python labels in P2 |
 | F14 | MINOR | Modbus | Address convention: the UI uses 0-based PDU addresses with no Modicon (4xxxx) translation shown, which is the usual off-by-one source. | INFERENCE | Native `DataAddress` provides explicit 5/6-digit Modicon ↔ PDU conversion |
 | F15 | MINOR | IEC 61850 | Online discovery only browses FC ST/MX/CO/SP/CF/DC, so SG/SE/SV/BL/EX attributes are not listed. | FACT: `_discover_online` | P3 |
@@ -70,9 +70,9 @@ Why:
 
 Rules carried into all phases: explicit Modbus addressing and word order on every point; IEC 61850 data model (SCL/LN/DO/DA/FC) kept separate from services (MMS read/write/control, reporting, GOOSE, SV); every active feature is rate-limited, bounded and read-only unless the user deliberately enables writes.
 
-## 4. Decision needed
+## 4. Decision record
 
-**F12 write policy.** Recommended: add a global *Live-device write policy* with three settings: `READ_ONLY` (default for new projects), `CONFIRM` (each write/control needs a confirmation that shows the object reference, value and ctlModel), and `ALLOW` (current behaviour, for simulators and the lab). It would apply equally to the UI, scripts and the PLC runtime. Existing projects would keep `ALLOW` until changed.
+**F12 write policy.** Option proposed: a global live-device write policy (READ_ONLY / CONFIRM / ALLOW). **Decision (Majid, 2026-12-14): no change.** Writes and controls remain available in the UI, scripts and PLC runtime as today. Only the new native scanner and probe tools are read-only, which they are by construction. The residual risk is an accidental write or control to a live device; it is mitigated by the IEC 61850 control path honouring the IED's ctlModel (F4) and by the FC checks on writes (F3).
 
 ## 5. Verification performed
 
