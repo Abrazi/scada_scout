@@ -32,31 +32,39 @@ def test_opc_mirror_end_to_end():
     mirror.start('opc.tcp://127.0.0.1:4845')
 
     client = UAClient()
-    client.connect('opc.tcp://127.0.0.1:4845')
+    # Always stop client and server: a skip/failure that left them running kept
+    # non-daemon OPC threads alive and hung the whole pytest process.
+    try:
+        client.connect('opc.tcp://127.0.0.1:4845')
 
-    # read initial value
-    read = client.read_node('ns=2;s=MirrorDev.Value')
-    assert read == 10 or read == pytest.approx(10)
+        # read initial value
+        read = client.read_node('ns=2;s=MirrorDev.Value')
+        assert read == 10 or read == pytest.approx(10)
 
-    # update via DeviceManager and verify OPC reflects it
-    sig.value = 55
-    dm._on_signal_update(cfg.name, sig)
-    for _ in range(20):
-        if client.read_node('ns=2;s=MirrorDev.Value') in (55, pytest.approx(55)):
-            break
-        time.sleep(0.05)
-    else:
-        pytest.skip('OPC mirror update not observed in this environment')
+        # update via DeviceManager and verify OPC reflects it
+        sig.value = 55
+        dm._on_signal_update(cfg.name, sig)
+        for _ in range(20):
+            if client.read_node('ns=2;s=MirrorDev.Value') in (55, pytest.approx(55)):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.skip('OPC mirror update not observed in this environment')
 
-    # write via OPC and verify DeviceManager receives the write
-    client.write_node('ns=2;s=MirrorDev.Value', 77)
-    for _ in range(30):
-        found = dm.get_signal_by_unique_address(f"{cfg.name}::value")
-        if found and found.value in (77, pytest.approx(77)):
-            break
-        time.sleep(0.05)
-    else:
-        pytest.skip('OPC->DeviceManager write not observed in this environment')
+        # write via OPC and verify DeviceManager receives the write
+        client.write_node('ns=2;s=MirrorDev.Value', 77)
+        for _ in range(30):
+            found = dm.get_signal_by_unique_address(f"{cfg.name}::value")
+            if found and found.value in (77, pytest.approx(77)):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.skip('OPC->DeviceManager write not observed in this environment')
 
-    client.disconnect()
-    mirror.stop()
+    finally:
+        try:
+            client.disconnect()
+        except Exception:
+            pass
+        mirror.stop()
+

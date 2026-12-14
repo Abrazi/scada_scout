@@ -382,10 +382,13 @@ class ControlDialog(QDialog):
         enum_label = None
 
         mapping = getattr(signal, "enum_map", None)
-        if not mapping and self._is_pos_stval(signal):
+        val = getattr(signal, 'value', None)
+        # The Dbpos labels only apply to a 2-bit double-point value. A boolean
+        # on a Pos.stVal path is not Dbpos: labelling True as "open" would show
+        # an operator the wrong switch position, so booleans get no Dbpos label.
+        if not mapping and self._is_pos_stval(signal) and not isinstance(val, bool):
             mapping = {0: "intermediate", 1: "open", 2: "closed", 3: "bad"}
 
-        val = getattr(signal, 'value', None)
         # booleans
         if isinstance(val, bool):
             num = int(val)
