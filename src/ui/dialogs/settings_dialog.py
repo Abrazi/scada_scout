@@ -27,8 +27,8 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("⚙️ Application Settings")
-        self.resize(950, 720)
-        self.setMinimumSize(900, 680)
+        self.resize(900, 640)
+        self.setMinimumSize(720, 520)
         
         self.settings = QSettings("ScadaScout", "UI")
         self._setup_ui()
@@ -60,7 +60,7 @@ class SettingsDialog(QDialog):
         
         # Guides & Setup tab
         self.guides_tab = self._create_guides_tab()
-        self.tabs.addTab(self.guides_tab, "📖 Guides & Setup")
+        self.tabs.addTab(self.guides_tab, "📖 Guides && Setup")
 
         # Network / Packet Capture tab
         self.network_tab = self._create_network_tab()
@@ -116,7 +116,7 @@ class SettingsDialog(QDialog):
             "Epic Bright: Optimized for daylight operation\n"
             "Legacy themes available for compatibility"
         )
-        theme_desc.setStyleSheet("font-size: 9pt; color: gray;")
+        theme_desc.setProperty("class", "note")
         theme_layout.addRow("", theme_desc)
         
         # Quick toggle button
@@ -368,20 +368,22 @@ class SettingsDialog(QDialog):
         spacing_layout = QFormLayout(spacing_group)
         
         self.widget_padding = QSpinBox()
-        self.widget_padding.setRange(2, 20)
-        self.widget_padding.setValue(8)
+        self.widget_padding.setRange(2, 12)
+        self.widget_padding.setValue(6)
         self.widget_padding.setSuffix(" px")
-        spacing_layout.addRow("Widget Padding:", self.widget_padding)
+        self.widget_padding.setToolTip("Horizontal padding inside text fields, combo boxes and spin boxes")
+        spacing_layout.addRow("Input Padding:", self.widget_padding)
         
         self.button_padding = QSpinBox()
         self.button_padding.setRange(4, 24)
-        self.button_padding.setValue(8)
+        self.button_padding.setValue(12)
         self.button_padding.setSuffix(" px")
+        self.button_padding.setToolTip("Horizontal padding inside push buttons")
         spacing_layout.addRow("Button Padding:", self.button_padding)
         
         # Border radius for rounded corners (create the widget here)
         self.border_radius = QSpinBox()
-        self.border_radius.setRange(0, 24)
+        self.border_radius.setRange(0, 12)
         self.border_radius.setValue(4)
         self.border_radius.setSuffix(" px")
         spacing_layout.addRow("Border Radius:", self.border_radius)
@@ -406,20 +408,22 @@ class SettingsDialog(QDialog):
         size_layout = QFormLayout(size_group)
         
         self.button_height = QSpinBox()
-        self.button_height.setRange(24, 48)
-        self.button_height.setValue(32)
+        self.button_height.setRange(22, 48)
+        self.button_height.setValue(30)
         self.button_height.setSuffix(" px")
+        self.button_height.setToolTip("Total height of push buttons")
         size_layout.addRow("Button Height:", self.button_height)
         
         self.input_height = QSpinBox()
-        self.input_height.setRange(24, 48)
-        self.input_height.setValue(32)
+        self.input_height.setRange(22, 48)
+        self.input_height.setValue(28)
         self.input_height.setSuffix(" px")
+        self.input_height.setToolTip("Total height of text fields, combo boxes and spin boxes")
         size_layout.addRow("Input Height:", self.input_height)
         
         self.icon_size = QSpinBox()
-        self.icon_size.setRange(16, 48)
-        self.icon_size.setValue(24)
+        self.icon_size.setRange(16, 32)
+        self.icon_size.setValue(20)
         self.icon_size.setSuffix(" px")
         size_layout.addRow("Icon Size:", self.icon_size)
         
@@ -767,7 +771,7 @@ For more details, see README.md and docs/ folder.
     def _create_color_button(self, default_color):
         """Create a button for color selection."""
         button = QPushButton()
-        button.setFixedSize(160, 36)
+        button.setFixedSize(120, 30)
         button.setProperty("color", default_color)
         self._update_color_button(button, default_color)
         button.clicked.connect(lambda: self._choose_color(button))
@@ -859,13 +863,13 @@ For more details, see README.md and docs/ folder.
         self._update_color_button(self.bg_alternate, self.settings.value("bg_alternate", "#f8f9fa"))
         
         # Layout
-        self.widget_padding.setValue(int(self.settings.value("widget_padding", 8)))
-        self.button_padding.setValue(int(self.settings.value("button_padding", 8)))
+        self.widget_padding.setValue(int(self.settings.value("widget_padding", 6)))
+        self.button_padding.setValue(int(self.settings.value("button_padding", 12)))
         self.border_radius.setValue(int(self.settings.value("border_radius", 4)))
         self.auto_save_layout.setChecked(self.settings.value("auto_save_layout", True, type=bool))
-        self.button_height.setValue(int(self.settings.value("button_height", 32)))
-        self.input_height.setValue(int(self.settings.value("input_height", 32)))
-        self.icon_size.setValue(int(self.settings.value("icon_size", 24)))
+        self.button_height.setValue(int(self.settings.value("button_height", 30)))
+        self.input_height.setValue(int(self.settings.value("input_height", 28)))
+        self.icon_size.setValue(int(self.settings.value("icon_size", 20)))
 
         # Copy behavior preference
         try:

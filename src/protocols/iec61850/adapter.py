@@ -1020,7 +1020,7 @@ class IEC61850Adapter(BaseProtocol):
             if state != iec61850.IED_STATE_CONNECTED:
                 # WINDOWS FIX: On Windows, connection state may temporarily show disconnected after control operations
                 # Try to recover by checking state multiple times
-                import time
+                pass  # uses module-level time (a local import made it unbound)
                 recovered = False
                 for attempt in range(3):
                     time.sleep(0.1)  # Wait 100ms between attempts
@@ -2015,7 +2015,7 @@ class IEC61850Adapter(BaseProtocol):
                     skip_ctlnum_read = getattr(self, '_skip_ctlnum_read', False)
                     
                     if not skip_ctlnum_read:
-                        import time
+                        pass  # uses module-level time (a local import made it unbound)
                         time.sleep(0.05) # Give IED 50ms to update SBOw
                         try:
                              # Some IEDs expose the assigned ctlNum in the DO. Use FC=ST.
@@ -2316,7 +2316,7 @@ class IEC61850Adapter(BaseProtocol):
             # Add delay to ensure IED is ready for OPERATE
             # Some IEDs require time between SELECT and OPERATE phases
             # First operation may need extra time for IED initialization
-            import time
+            pass  # uses module-level time (a local import made it unbound)
             if ctx and not hasattr(ctx, '_first_operate_done'):
                 time.sleep(0.3)  # 300ms delay for first operation
                 if self.event_logger:
@@ -2329,7 +2329,7 @@ class IEC61850Adapter(BaseProtocol):
                     self.event_logger.info("IEC61850", f"→ Sending OPERATE to IED (ctlVal={bool(actual_value)})")
                 
                 # Some IEDs require timestamp for OPERATE - use current time in milliseconds
-                import time
+                pass  # uses module-level time (a local import made it unbound)
                 timestamp = int(time.time() * 1000)  # Current time in ms since epoch
                 success = iec61850.ControlObjectClient_operate(control_client, mms_val, timestamp)
                 

@@ -55,37 +55,21 @@ class MainWindow(QMainWindow):
         # Store reference to title bar (will be set later)
         self._title_bar = None
         
-        # Scale initial size for Windows DPI and screen size
-        base_width, base_height = 1280, 800
-        min_width, min_height = 1200, 650
-        scale = 1.0
-        try:
-            if platform.system() == "Windows":
-                screen = QGuiApplication.primaryScreen()
-                if screen:
-                    scale = screen.logicalDotsPerInch() / 96.0
-        except Exception:
-            scale = 1.0
-
-        scaled_width = int(base_width * scale)
-        scaled_height = int(base_height * scale)
-        scaled_min_width = int(min_width * scale)
-        scaled_min_height = int(min_height * scale)
-
+        # Initial size: 85% of the available screen, capped at 1600x1000.
+        # Sizes are logical pixels; Qt 6 applies the OS DPI scale itself.
+        width, height = 1400, 880
         try:
             screen = QGuiApplication.primaryScreen()
             if screen:
                 avail = screen.availableGeometry()
-                scaled_width = min(scaled_width, int(avail.width() * 0.95))
-                scaled_height = min(scaled_height, int(avail.height() * 0.90))
-                scaled_min_width = min(scaled_min_width, max(800, int(avail.width() * 0.60)))
-                scaled_min_height = min(scaled_min_height, max(500, int(avail.height() * 0.55)))
+                width = max(900, min(1600, int(avail.width() * 0.85)))
+                height = max(600, min(1000, int(avail.height() * 0.85)))
+                width = min(width, avail.width())
+                height = min(height, avail.height())
         except Exception:
             pass
-
-        self.resize(scaled_width, scaled_height)
-        # Set minimum size to ensure all controls fit in two-row layout
-        self.setMinimumSize(scaled_min_width, scaled_min_height)
+        self.resize(width, height)
+        self.setMinimumSize(880, 560)
         
         # Use frameless window with custom VSCode-style title bar
         self.setWindowFlags(Qt.Window)
@@ -141,6 +125,9 @@ class MainWindow(QMainWindow):
         central_widget.setObjectName("CentralWorkspace")
         central_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setCentralWidget(central_widget)
+        # All content lives in dock panels; a hidden central widget lets the
+        # docks use the full window instead of leaving an empty gap in the middle.
+        central_widget.hide()
 
         # Central placeholder for an empty workspace (icon + short hint).
         # Keep this as a well-behaved child (prevents stray top-level floating widgets).
@@ -526,11 +513,14 @@ class MainWindow(QMainWindow):
 
         # Populate toolbar with primary actions (icons from theme where possible)
         from PySide6.QtGui import QIcon
-        def _icon(name, fallback_text=None):
+        # Actions whose icon is drawn by us (no system theme icon available);
+        # recoloured on theme change by _refresh_toolbar_glyphs().
+        self._toolbar_glyph_actions = []
+
+        def _icon(name, fallback_text=None, glyph=None):
             ic = QIcon.fromTheme(name)
-            if ic.isNull() and fallback_text:
-                # Create a simple text-based icon substitute using QIcon.fromTheme fallback
-                return QIcon()
+            if ic.isNull() and glyph:
+                return None  # resolved below once the action exists
             return ic
 
         new_action = QAction(_icon('document-new', 'New'), 'New', self)
@@ -567,19 +557,22 @@ class MainWindow(QMainWindow):
 
         self.toolbar.addSeparator()
 
-        reset_action = QAction(_icon('view-refresh', 'Reset'), 'Reset Layout', self)
+        reset_action = QAction('Reset Layout', self)
+        self._set_toolbar_icon(reset_action, 'view-refresh', 'layout-reset')
         reset_action.setStatusTip('Reset layout to default')
         reset_action.triggered.connect(self._on_reset_layout)
         self.toolbar.addAction(reset_action)
 
-        settings_action = QAction(_icon('preferences-system', 'Settings'), 'Settings', self)
+        settings_action = QAction('Settings', self)
+        self._set_toolbar_icon(settings_action, 'preferences-system', 'gear')
         settings_action.setStatusTip('Open settings')
         settings_action.triggered.connect(self._show_settings_dialog)
         self.toolbar.addAction(settings_action)
 
         # Small theme toggle on the far right
         self.toolbar.addSeparator()
-        toggle_theme_action = QAction(_icon('color-management', 'Theme'), 'Toggle Theme', self)
+        toggle_theme_action = QAction('Toggle Theme', self)
+        self._set_toolbar_icon(toggle_theme_action, 'color-management', 'contrast')
         toggle_theme_action.setStatusTip('Toggle Epic Dark/Bright theme')
         toggle_theme_action.triggered.connect(self._toggle_theme)
         self.toolbar.addAction(toggle_theme_action)
@@ -587,7 +580,7 @@ class MainWindow(QMainWindow):
         # Ensure toolbar is visible and set reasonable icon size (may be overridden by settings)
         try:
             from PySide6.QtCore import QSize
-            icon_size = 24
+            icon_size = 20
             self.toolbar.setIconSize(QSize(icon_size, icon_size))
             self.toolbar.show()
         except Exception:
@@ -600,6 +593,27 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         
+    def _set_toolbar_icon(self, action, theme_name, glyph):
+        """Use the system theme icon when available, else a theme-coloured glyph."""
+        from PySide6.QtGui import QIcon
+        icon = QIcon.fromTheme(theme_name)
+        if icon.isNull():
+            from src.ui.theme_icons import glyph_icon
+            from src.ui.theme_presets import ColorRole
+            icon = glyph_icon(glyph, self.theme_manager.get_color(ColorRole.TEXT_PRIMARY))
+            self._toolbar_glyph_actions.append((action, glyph))
+        action.setIcon(icon)
+
+    def _refresh_toolbar_glyphs(self):
+        try:
+            from src.ui.theme_icons import glyph_icon
+            from src.ui.theme_presets import ColorRole
+            color = self.theme_manager.get_color(ColorRole.TEXT_PRIMARY)
+            for action, glyph in getattr(self, '_toolbar_glyph_actions', []):
+                action.setIcon(glyph_icon(glyph, color))
+        except Exception:
+            pass
+
     def _create_statusbar(self):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
@@ -1274,67 +1288,11 @@ class MainWindow(QMainWindow):
         app_font = QFont(font_family, font_size)
         QApplication.instance().setFont(app_font)
 
-        # Layout sizes
-        widget_padding = settings.value("widget_padding", 8, type=int)
-        button_padding = settings.value("button_padding", 8, type=int)
-        border_radius = settings.value("border_radius", 4, type=int)
-        button_height = settings.value("button_height", 32, type=int)
-        input_height = settings.value("input_height", 32, type=int)
-        icon_size = settings.value("icon_size", 24, type=int)
-
-        # Windows DPI scaling: scale pixel-based sizes so controls aren't tiny
-        try:
-            if platform.system() == "Windows":
-                screen = QApplication.primaryScreen()
-                if screen:
-                    scale = screen.logicalDotsPerInch() / 96.0
-                    widget_padding = max(2, int(widget_padding * scale))
-                    button_padding = max(2, int(button_padding * scale))
-                    border_radius = max(2, int(border_radius * scale))
-                    button_height = max(20, int(button_height * scale))
-                    input_height = max(20, int(input_height * scale))
-                    icon_size = max(16, int(icon_size * scale))
-        except Exception:
-            pass
-
-        # Build overrides for sizes and fonts so QSS doesn't lock to defaults
-        overrides = f"""
-QWidget {{ font-size: {font_size}pt; }}
-QPushButton {{ padding: {button_padding}px; min-height: {button_height}px; border-radius: {border_radius}px; }}
-QToolButton {{ padding: {button_padding}px; border-radius: {border_radius}px; }}
-QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ padding: {widget_padding}px; min-height: {input_height}px; border-radius: {border_radius}px; }}
-QMenuBar::item {{ padding: {widget_padding}px {button_padding + 6}px; font-size: {font_size + 1}pt; }}
-QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-size: {font_size + 1}pt; }}
-"""
-        # Style variants (Modern / Classic / Flat) only add shape/layout tweaks, not color
-        style_variant = settings.value("style", "Modern")
-        style_extra = ""
-        if style_variant == "Modern":
-            style_extra = f"""
-    QPushButton {{ border-radius: {max(4, border_radius)}px; padding: {button_padding + 2}px; }}
-    QToolButton {{ border-radius: {max(4, border_radius)}px; }}
-    QWidget {{ border-radius: {max(4, border_radius)}px; }}
-    """
-        elif style_variant == "Classic":
-            style_extra = f"""
-    QPushButton {{ border-radius: {max(2, border_radius // 2)}px; padding: {max(4, button_padding - 2)}px; }}
-    QToolButton {{ border-radius: {max(2, border_radius // 2)}px; }}
-    QWidget {{ border-radius: {max(2, border_radius // 2)}px; }}
-    QWidget {{ font-size: {max(8, font_size - 1)}pt; }}
-    """
-        elif style_variant == "Flat":
-            style_extra = f"""
-    QPushButton {{ border-radius: {max(6, border_radius + 2)}px; padding: {button_padding + 4}px; border: none; }}
-    QToolButton {{ border-radius: {max(6, border_radius + 2)}px; }}
-    QWidget {{ border-radius: {max(6, border_radius + 2)}px; }}
-    """
-        # Only append style_extra if not already present in base_style
-        overrides += "\n" + style_extra
-
-        # Theme is now managed by ThemeManager, so no need to apply base_style manually
-        # Just apply the overrides on top of the current theme
-        current_stylesheet = QApplication.instance().styleSheet()
-        QApplication.instance().setStyleSheet(current_stylesheet + "\n" + overrides)
+        # Sizes (button/input height, padding, radius, style variant) are read by
+        # the ThemeManager itself, so they survive theme switches. Qt 6 already
+        # scales pixel sizes for high-DPI screens; do not scale them again here.
+        icon_size = max(16, min(32, settings.value("icon_size", 20, type=int)))
+        self.theme_manager.refresh()
 
         # Apply icon size to toolbar if present
         try:
@@ -1914,6 +1872,7 @@ QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-siz
     
     def _on_theme_changed(self, theme_name: str):
         """Handle theme changed event."""
+        self._refresh_toolbar_glyphs()
         # Update VSCode title bar theme
         if hasattr(self, 'vscode_title_bar'):
             self.vscode_title_bar.update_theme()
@@ -1926,28 +1885,10 @@ QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-siz
     
     def _update_menu_bar_theme(self):
         """Update menu bar colors based on current theme."""
+        # The application stylesheet already themes the menu bar; clear any
+        # per-widget override so both stay in sync.
         try:
-            from src.ui.theme_presets import ColorRole
-            
-            bg_color = self.theme_manager.get_color(ColorRole.TOOLBAR_BACKGROUND)
-            text_color = self.theme_manager.get_color(ColorRole.TEXT_PRIMARY)
-            border_color = self.theme_manager.get_color(ColorRole.BORDER)
-            
-            # Apply to menu bar
-            self.menuBar().setStyleSheet(f"""
-                QMenuBar {{
-                    background-color: {bg_color};
-                    color: {text_color};
-                    border-bottom: 1px solid {border_color};
-                }}
-                QMenuBar::item {{
-                    color: {text_color};
-                }}
-            """)
-            
-            # Update window title in window title bar
-            self.setWindowTitle(f"Scada Scout - {self.theme_manager.get_current_theme().value.title()} Theme")
-            
+            self.menuBar().setStyleSheet("")
         except Exception:
             pass
     

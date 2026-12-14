@@ -155,14 +155,25 @@ class ThemeManager(QObject):
             app: QApplication instance
         """
         self._app = app
-        
-        # Import stylesheet generator
-        from .styles import generate_stylesheet
-        
-        stylesheet = generate_stylesheet(self._current_theme, self._colors)
-        app.setStyleSheet(stylesheet)
-        
+
+        from .styles import generate_stylesheet, build_palette, UiMetrics
+
+        # Sizes come from Settings > Layout so they survive theme switches.
+        metrics = UiMetrics.from_settings(QSettings("ScadaScout", "UI"))
+
+        from . import window_fit
+        window_fit.install(app)
+
+        app.setPalette(build_palette(self._current_theme, self._colors))
+        app.setStyleSheet(generate_stylesheet(self._current_theme, self._colors, metrics))
+
         logger.info(f"Applied {self._current_theme.value} theme to application")
+
+    def refresh(self) -> None:
+        """Re-apply the current theme (e.g. after layout/size settings changed)."""
+        app = self._app or QApplication.instance()
+        if app is not None:
+            self.apply_to_application(app)
     
     def is_dark_theme(self) -> bool:
         """Check if current theme is dark."""
