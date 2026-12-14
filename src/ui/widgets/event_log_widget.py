@@ -10,13 +10,15 @@ from src.core.packet_capture import PacketCaptureWorker
 import psutil
 
 from src.core.event_logger import EventLogger
+from src.ui.widgets.flow_layout import FlowLayout
 
 class EventLogWidget(QWidget):
     """
     Widget for displaying diagnostic events and IEC 61850 transactions.
     """
-    def __init__(self, parent=None):
+    def __init__(self, device_manager=None, parent=None):
         super().__init__(parent)
+        self.device_manager = device_manager
         self._setup_ui()
         
     def _setup_ui(self):
@@ -29,9 +31,29 @@ class EventLogWidget(QWidget):
         self.text_edit.setObjectName("eventLog")
         layout.addWidget(self.text_edit)
         
+        # Filter bar (like Wireshark)
+        filter_bar_layout = QHBoxLayout()
+        
+        lbl_filter = QLabel("Filter:")
+        filter_bar_layout.addWidget(lbl_filter)
+        
+        self.le_filter = QLineEdit()
+        self.le_filter.setPlaceholderText("Filter events (e.g., 'error', 'level:ERROR', 'source:DeviceName', 'connection')")
+        self.le_filter.textChanged.connect(self._on_filter_text_changed)
+        filter_bar_layout.addWidget(self.le_filter)
+        
+        self.btn_filter_clear = QPushButton("✕")
+        self.btn_filter_clear.setProperty("class", "icon")
+        self.btn_filter_clear.setToolTip("Clear filter")
+        self.btn_filter_clear.clicked.connect(lambda: self.le_filter.clear())
+        filter_bar_layout.addWidget(self.btn_filter_clear)
+        
+        layout.addLayout(filter_bar_layout)
+        
         # Control buttons in two rows for better flexibility
         # Row 1: Basic controls
-        row1_layout = QHBoxLayout()
+        row1_container = QWidget()
+        row1_layout = FlowLayout(row1_container)
         
         self.chk_verbose = QCheckBox("Show All Events")
         self.chk_verbose.setChecked(True)
@@ -43,14 +65,19 @@ class EventLogWidget(QWidget):
         self.btn_pause.clicked.connect(self._toggle_pause)
         row1_layout.addWidget(self.btn_pause)
         
-        # Filter Source
+        # Filter Source  — populated with All Sources / Application / separator / <device names>
         self.combo_source = QComboBox()
         self.combo_source.addItem("All Sources")
         self.combo_source.addItem("Application")
-        self.combo_source.addItem("Devices")
         self.combo_source.currentTextChanged.connect(self._apply_source_filter)
-        self.combo_source.setMinimumWidth(120)
+        self.combo_source.setMinimumWidth(180)
+        self.combo_source.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         row1_layout.addWidget(self.combo_source)
+        
+        # Device details label — shows connection info for selected device
+        self.lbl_device_details = QLabel("")
+        self.lbl_device_details.setProperty("class", "note")
+        row1_layout.addWidget(self.lbl_device_details)
         
         self.btn_clear = QPushButton("🗑️ Clear")
         self.btn_clear.clicked.connect(self.clear_log)
@@ -60,16 +87,23 @@ class EventLogWidget(QWidget):
         self.btn_export.clicked.connect(self._export_log)
         row1_layout.addWidget(self.btn_export)
         
-        row1_layout.addStretch()
-        layout.addLayout(row1_layout)
+        layout.addWidget(row1_container)
 
         # Row 2: Packet Capture Controls
-        row2_layout = QHBoxLayout()
+        row2_container = QWidget()
+        row2_layout = FlowLayout(row2_container)
         
         self.btn_capture = QPushButton("📡 Capture")
         self.btn_capture.setCheckable(True)
         self.btn_capture.clicked.connect(self._toggle_capture)
         row2_layout.addWidget(self.btn_capture)
+
+        # Capture type selector
+        self.combo_capture_type = QComboBox()
+        self.combo_capture_type.addItem("Network", "network")
+        self.combo_capture_type.addItem("Serial", "serial")
+        self.combo_capture_type.currentTextChanged.connect(self._on_capture_type_changed)
+        row2_layout.addWidget(self.combo_capture_type)
 
         self.combo_capture_filter = QComboBox()
         self.combo_capture_filter.addItem("MMS (TCP 102)", "tcp port 102")
@@ -84,10 +118,24 @@ class EventLogWidget(QWidget):
         self.combo_iface.setMinimumWidth(120)
         row2_layout.addWidget(self.combo_iface)
 
+        # Serial port selector (initially hidden)
+        self.combo_serial_port = QComboBox()
+        self.combo_serial_port.setMinimumWidth(120)
+        self.combo_serial_port.hide()
+        row2_layout.addWidget(self.combo_serial_port)
+
+        # Serial baudrate selector (initially hidden)
+        self.combo_serial_baud = QComboBox()
+        self.combo_serial_baud.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.combo_serial_baud.setCurrentText("9600")
+        self.combo_serial_baud.setMaximumWidth(80)
+        self.combo_serial_baud.hide()
+        row2_layout.addWidget(self.combo_serial_baud)
+
         self.btn_refresh_ifaces = QPushButton("↻")
-        self.btn_refresh_ifaces.setToolTip("Refresh Network Interfaces")
-        self.btn_refresh_ifaces.setMaximumWidth(40)
-        self.btn_refresh_ifaces.clicked.connect(self._populate_ifaces)
+        self.btn_refresh_ifaces.setToolTip("Refresh Interfaces/Ports")
+        self.btn_refresh_ifaces.setProperty("class", "icon")
+        self.btn_refresh_ifaces.clicked.connect(self._populate_interfaces)
         row2_layout.addWidget(self.btn_refresh_ifaces)
 
         self.chk_log_file = QCheckBox("Log to File")
@@ -101,13 +149,13 @@ class EventLogWidget(QWidget):
 
         self.btn_browse_log = QPushButton("...")
         self.btn_browse_log.setToolTip("Browse for log file location")
-        self.btn_browse_log.setMaximumWidth(40)
+        self.btn_browse_log.setProperty("class", "icon")
         self.btn_browse_log.clicked.connect(self._browse_log_file)
         row2_layout.addWidget(self.btn_browse_log)
 
         self.btn_open_log = QPushButton("📂")
         self.btn_open_log.setToolTip("Open log file")
-        self.btn_open_log.setMaximumWidth(40)
+        self.btn_open_log.setProperty("class", "icon")
         self.btn_open_log.clicked.connect(self._open_log_file)
         row2_layout.addWidget(self.btn_open_log)
 
@@ -116,14 +164,14 @@ class EventLogWidget(QWidget):
 
         self.lbl_max_mb = QLabel("Max MB:")
         self.le_max_mb = QLineEdit()
-        self.le_max_mb.setMaximumWidth(60)
+        self.le_max_mb.setFixedWidth(56)
         self.le_max_mb.setPlaceholderText("10")
         row2_layout.addWidget(self.lbl_max_mb)
         row2_layout.addWidget(self.le_max_mb)
 
         self.lbl_max_files = QLabel("Rot:")
         self.le_max_files = QLineEdit()
-        self.le_max_files.setMaximumWidth(40)
+        self.le_max_files.setFixedWidth(44)
         self.le_max_files.setPlaceholderText("5")
         row2_layout.addWidget(self.lbl_max_files)
         row2_layout.addWidget(self.le_max_files)
@@ -133,14 +181,17 @@ class EventLogWidget(QWidget):
         self.btn_apply_rotation.clicked.connect(self._apply_rotation_settings)
         row2_layout.addWidget(self.btn_apply_rotation)
 
-        row2_layout.addStretch()
-        layout.addLayout(row2_layout)
+        layout.addWidget(row2_container)
 
         # Populate interfaces initially
-        self._populate_ifaces()
+        self._populate_interfaces()
 
         self.is_paused = False
-        self.source_filter = "All Sources" # or specific device name
+        self.source_filter = "All Sources"  # or specific device name
+        self.text_filter = ""  # Free-text filter from filter bar
+        self._known_device_names: set = set()  # updated by update_device_list()
+        self._device_details: dict = {}  # Maps device name to config details
+        self._last_event_sig = None
         
         self.capture_worker = PacketCaptureWorker()
         self.capture_worker.packet_captured.connect(self._on_packet_captured)
@@ -179,46 +230,64 @@ class EventLogWidget(QWidget):
         try:
             if hasattr(self, '_pending_default_iface') and self._pending_default_iface:
                 # Populate interfaces then set selection if present
-                self._populate_ifaces()
-                idx = self.combo_iface.findText(self._pending_default_iface)
-                if idx >= 0:
-                    self.combo_iface.setCurrentIndex(idx)
+                self._populate_interfaces()
+                # Set selection based on capture type
+                capture_type = self.combo_capture_type.currentData()
+                if capture_type == "network":
+                    idx = self.combo_iface.findText(self._pending_default_iface)
+                    if idx >= 0:
+                        self.combo_iface.setCurrentIndex(idx)
         except Exception:
             pass
 
+        # Initialize capture type UI
+        self._on_capture_type_changed()
+
     def _toggle_capture(self):
         if self.btn_capture.isChecked():
-            # Check if scapy is available before proceeding
-            if not self.capture_worker._scapy_available:
-                error_msg = f"Scapy is not installed. Error: {self.capture_worker._scapy_error}\n\nTo enable packet capture, install scapy:\n  pip install scapy\n\nOn Linux, you may also need: sudo apt-get install tcpdump"
-                self.log_event("ERROR", "Network", error_msg)
-                self.btn_capture.setChecked(False)
-                QMessageBox.warning(self, "Scapy Not Available", error_msg)
-                return
-            # Check raw-socket / pcap privileges (non-root may be unable to capture)
-            if not self._has_raw_socket_privileges():
-                warn = (
-                    "Current user lacks privileges to capture packets.\n"
-                    "You can either run the application as root (not recommended),\n"
-                    "or grant capture capabilities to the Python interpreter used by the venv.\n\n"
-                    "For example (run once):\n"
-                    "  sudo setcap 'cap_net_raw,cap_net_admin+eip' /path/to/venv/bin/python\n\n"
-                    "Alternatively install and use `dumpcap` with appropriate permissions,\n"
-                    "or run via a privileged capture helper.\n"
-                    "Capture will likely fail without one of these.\n"
-                )
-                self.log_event("WARNING", "Network", warn)
-                QMessageBox.warning(self, "Insufficient Capture Privileges", warn)
-                self.btn_capture.setChecked(False)
-                return
+            capture_type = self.combo_capture_type.currentData()
+            
+            if capture_type == "network":
+                # Check if scapy is available before proceeding
+                if not self.capture_worker._scapy_available:
+                    import sys
+                    if sys.platform.startswith('win'):
+                        error_msg = f"Scapy is not installed. Error: {self.capture_worker._scapy_error}\n\nTo enable packet capture, install scapy:\n  pip install scapy\n\nOn Windows, you also need Npcap (installed with Wireshark)."
+                    else:
+                        error_msg = f"Scapy is not installed. Error: {self.capture_worker._scapy_error}\n\nTo enable packet capture, install scapy:\n  pip install scapy\n\nOn Linux, you may also need: sudo apt-get install tcpdump"
+                    self.log_event("ERROR", "Network", error_msg)
+                    self.btn_capture.setChecked(False)
+                    QMessageBox.warning(self, "Scapy Not Available", error_msg)
+                    return
+                # Check raw-socket / pcap privileges (only relevant on Linux)
+                priv_result = self._check_capture_privileges()
+                if priv_result:
+                    self.log_event("WARNING", "Network", priv_result)
+                    QMessageBox.warning(self, "Insufficient Capture Privileges", priv_result)
+                    self.btn_capture.setChecked(False)
+                    return
+            elif capture_type == "serial":
+                # Check if pyserial is available
+                if not self.capture_worker._scapy_available and not hasattr(self.capture_worker, '_serial_available'):
+                    # We need to check pyserial availability
+                    try:
+                        import serial
+                        self.capture_worker._serial_available = True
+                    except ImportError:
+                        error_msg = "pyserial is not installed. Install with: pip install pyserial"
+                        self.log_event("ERROR", "Serial", error_msg)
+                        self.btn_capture.setChecked(False)
+                        QMessageBox.warning(self, "Serial Not Available", error_msg)
+                        return
             
             filter_str = self.combo_capture_filter.currentData()
+            
             # Apply logging and interface settings to worker
             log_to_file = self.chk_log_file.isChecked()
             log_path = self.le_log_file.text() if self.le_log_file.text() else None
             # If user requested logging but didn't provide a path, use default in cwd
             if log_to_file and not log_path:
-                default_path = os.path.join(os.getcwd(), "packets.log")
+                default_path = os.path.join(os.getcwd(), "capture.log")
                 self.le_log_file.setText(default_path)
                 log_path = default_path
             json_fmt = self.chk_log_json.isChecked()
@@ -226,7 +295,7 @@ class EventLogWidget(QWidget):
                 try:
                     self.capture_worker.set_log_file(log_path, json_format=json_fmt)
                 except Exception as e:
-                    self.log_event("ERROR", "Network", f"Failed to set log file: {e}")
+                    self.log_event("ERROR", "Capture", f"Failed to set log file: {e}")
 
             # Apply rotation settings now if provided
             try:
@@ -238,29 +307,76 @@ class EventLogWidget(QWidget):
             except Exception:
                 pass
 
-            iface = self.combo_iface.currentText()
-            if iface and iface != "(none)":
-                try:
-                    self.capture_worker.set_interface(iface)
-                except Exception as e:
-                    self.log_event("ERROR", "Network", f"Failed to set interface: {e}")
+            if capture_type == "network":
+                iface = self.combo_iface.currentText()
+                if iface and iface != "(none)":
+                    try:
+                        self.capture_worker.set_interface(iface)
+                    except Exception as e:
+                        self.log_event("ERROR", "Network", f"Failed to set interface: {e}")
+            else:  # serial
+                serial_port = self.combo_serial_port.currentData()
+                baudrate = int(self.combo_serial_baud.currentText())
+                if serial_port:
+                    try:
+                        self.capture_worker.set_serial_port(serial_port, baudrate)
+                    except Exception as e:
+                        self.log_event("ERROR", "Serial", f"Failed to configure serial port: {e}")
 
             try:
-                self.capture_worker.start_capture(filter_str)
-                self.log_event("INFO", "Network", f"Started capture with filter: {filter_str}")
+                # --- RTU tap mode: try eavesdropping on an existing transport first ---
+                if capture_type == "serial" and self.device_manager:
+                    transport = self._find_rtu_transport()
+                    if transport is not None:
+                        if self.capture_worker.start_rtu_tap(transport):
+                            port_name = getattr(getattr(transport, 'config', None), 'port', '?')
+                            self.log_event("INFO", "Capture",
+                                           f"Started RTU tap on {port_name} (eavesdrop mode — port stays open)")
+                            self._update_capture_button_style(running=True)
+                            return
+
+                self.capture_worker.start_capture(filter_str, capture_type=capture_type)
+                capture_desc = "network" if capture_type == "network" else f"serial ({self.combo_serial_port.currentData()}@{self.combo_serial_baud.currentText()})"
+                self.log_event("INFO", "Capture", f"Started {capture_desc} capture with filter: {filter_str}")
                 self._update_capture_button_style(running=True)
             except Exception as e:
-                self.log_event("ERROR", "Network", f"Failed to start capture: {e}")
+                self.log_event("ERROR", "Capture", f"Failed to start capture: {e}")
                 QMessageBox.critical(self, "Capture Error", f"Failed to start capture: {e}")
                 self.btn_capture.setChecked(False)
                 self._update_capture_button_style(running=False, error=True)
         else:
             self.capture_worker.stop_capture()
-            self.log_event("INFO", "Network", "Stopped capture")
+            self.log_event("INFO", "Capture", "Stopped capture")
             self._update_capture_button_style(running=False)
 
+    def _find_rtu_transport(self):
+        """Search connected devices for a Modbus RTU transport that is open.
+
+        Returns the first open SerialTransport (or any transport with
+        add_tap_callback), or None.
+        """
+        if not self.device_manager:
+            return None
+        try:
+            for device in self.device_manager.get_all_devices():
+                protocol = self.device_manager.get_protocol(device.config.name)
+                if protocol is None:
+                    continue
+                transport = getattr(protocol, 'transport', None)
+                if transport is None:
+                    continue
+                if hasattr(transport, 'add_tap_callback') and getattr(transport, 'is_open', False):
+                    return transport
+        except Exception:
+            pass
+        return None
+
     def _on_packet_captured(self, summary: str):
-        self.log_event("PACKET", "Network", summary)
+        # Determine if this is a network or serial packet
+        if "[SERIAL]" in summary:
+            self.log_event("PACKET", "Serial", summary)
+        else:
+            self.log_event("PACKET", "Network", summary)
 
     def _update_capture_button_style(self, running: bool, error: bool = False):
         """Visually update the capture button to indicate running/stopped/error."""
@@ -285,18 +401,59 @@ class EventLogWidget(QWidget):
             apply_button_class(self.btn_capture, None)
             self.btn_capture.setText("📡 Capture")
 
-    def _has_raw_socket_privileges(self) -> bool:
-        """Quick check whether current process can open a raw AF_PACKET socket (Linux).
-        Returns True if allowed, False otherwise.
+    def _check_capture_privileges(self) -> str:
+        """Check if current process has packet capture privileges.
+        Returns error message string if privileges insufficient, or empty string if OK.
+        On Windows, this always returns empty (privilege check happens at capture time).
+        On Linux, tests AF_PACKET socket creation.
         """
+        import sys
+        
+        # On Windows, Npcap handles privileges - check at runtime
+        if sys.platform.startswith('win'):
+            return ""  # Don't pre-check on Windows
+
+        # If dumpcap is selected (or auto with dumpcap available), skip raw-socket check
+        try:
+            preferred = getattr(self.capture_worker, "_preferred_backend", "auto")
+            dumpcap_available = bool(getattr(self.capture_worker, "_dumpcap_path", None))
+            if preferred == "dumpcap" or (preferred == "auto" and dumpcap_available):
+                return ""
+        except Exception:
+            pass
+        
+        # On Linux/Unix, try to create a raw packet socket
         try:
             import socket
-            # Try to create a raw packet socket (only works on Linux)
             s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
             s.close()
-            return True
+            return ""  # Success
+        except AttributeError:
+            # AF_PACKET not available (not Linux)
+            return ""
+        except PermissionError:
+            # Linux: insufficient privileges
+            import os
+            import shutil
+            python_path = os.path.realpath(sys.executable)
+            dumpcap_path = shutil.which("dumpcap") or "/usr/bin/dumpcap"
+            warn = (
+                "Current user lacks privileges to capture packets on Linux.\n\n"
+                "Solutions:\n"
+                "1. Use dumpcap (recommended):\n"
+                "   sudo apt-get install wireshark\n"
+                f"   sudo setcap 'cap_net_raw,cap_net_admin+eip' {dumpcap_path}\n\n"
+                "2. Grant capture capabilities to the real Python interpreter (run once):\n"
+                f"   sudo setcap 'cap_net_raw,cap_net_admin+eip' {python_path}\n\n"
+                "3. Run the application with sudo (not recommended)\n\n"
+                "Capture will likely fail without one of these.\n\n"
+                "Note: If dumpcap is already installed and configured on your system,\n"
+                "you can ignore this warning and select the dumpcap backend for capture."
+            )
+            return warn
         except Exception:
-            return False
+            # Other error - allow attempt (might work with dumpcap)
+            return ""
 
     def _browse_log_file(self):
         filename, _ = QFileDialog.getSaveFileName(self, "Select packet log file", "packets.log", "Log Files (*.log *.txt);;All Files (*)")
@@ -335,19 +492,67 @@ class EventLogWidget(QWidget):
         except Exception as e:
             self.log_event("ERROR", "Network", f"Failed to apply rotation: {e}")
 
-    def _populate_ifaces(self):
-        self.combo_iface.clear()
-        try:
-            addrs = psutil.net_if_addrs()
-            if not addrs:
+    def _populate_interfaces(self):
+        """Populate network interfaces or serial ports based on capture type."""
+        capture_type = self.combo_capture_type.currentData()
+        
+        if capture_type == "network":
+            self.combo_iface.clear()
+            self.combo_iface.show()
+            self.combo_serial_port.hide()
+            self.combo_serial_baud.hide()
+            
+            try:
+                addrs = psutil.net_if_addrs()
+                if not addrs:
+                    self.combo_iface.addItem("(none)")
+                    return
+                # Add an empty option for default
+                self.combo_iface.addItem("")
+                for name in sorted(addrs.keys()):
+                    self.combo_iface.addItem(name)
+            except Exception:
                 self.combo_iface.addItem("(none)")
-                return
-            # Add an empty option for default
-            self.combo_iface.addItem("")
-            for name in sorted(addrs.keys()):
-                self.combo_iface.addItem(name)
-        except Exception:
-            self.combo_iface.addItem("(none)")
+        else:  # serial
+            self.combo_iface.hide()
+            self.combo_serial_port.show()
+            self.combo_serial_baud.show()
+            
+            self.combo_serial_port.clear()
+            try:
+                ports = self.capture_worker.get_available_serial_ports()
+                if not ports:
+                    self.combo_serial_port.addItem("(none)")
+                    return
+                # Add an empty option for default
+                self.combo_serial_port.addItem("")
+                for device, description in ports:
+                    display_text = f"{device} - {description}" if description else device
+                    self.combo_serial_port.addItem(display_text, device)
+            except Exception:
+                self.combo_serial_port.addItem("(none)")
+
+    def _on_capture_type_changed(self):
+        """Handle capture type change between network and serial."""
+        self._populate_interfaces()
+        
+        # Update filter options based on type
+        self.combo_capture_filter.clear()
+        capture_type = self.combo_capture_type.currentData()
+        
+        if capture_type == "network":
+            self.combo_capture_filter.addItem("MMS (TCP 102)", "tcp port 102")
+            self.combo_capture_filter.addItem("GOOSE (0x88b8)", "ether proto 0x88b8")
+            self.combo_capture_filter.addItem("SV (0x88ba)", "ether proto 0x88ba")
+            self.combo_capture_filter.addItem("All TCP", "tcp")
+            self.combo_capture_filter.addItem("All Traffic", "")
+        else:  # serial
+            self.combo_capture_filter.addItem("Modbus RTU", "modbus")
+            self.combo_capture_filter.addItem("All Serial", "")
+
+    def _populate_ifaces(self):
+        """Legacy method for backward compatibility."""
+        self._populate_interfaces()
 
     def _on_capture_error(self, err: str):
         self.log_event("ERROR", "Network", err)
@@ -364,29 +569,89 @@ class EventLogWidget(QWidget):
                 f"{err}\n\nPacket capture requires elevated privileges.\nOn Linux: Try running with sudo\nOn Windows: Run as Administrator")
 
     def update_device_list(self, devices):
-        """Updates the source filter with available devices."""
+        """Updates the source filter with available devices.
+        
+        Displays device names with connection details (IP:port or serial port info).
+        Stores device configs for filtering later.
+        """
         # preserve current selection
         current = self.combo_source.currentText()
-        
+
         self.combo_source.blockSignals(True)
         self.combo_source.clear()
         self.combo_source.addItem("All Sources")
-        self.combo_source.addItem("Application") 
+        self.combo_source.addItem("Application")
         self.combo_source.insertSeparator(2)
+
+        self._known_device_names = set()
+        self._device_details.clear()
         
         for dev in devices:
-            # Handle if dev is a Device object or a string name
-            name = dev.config.name if hasattr(dev, 'config') else str(dev)
-            self.combo_source.addItem(name)
+            config = dev.config if hasattr(dev, 'config') else None
+            if not config:
+                continue
+                
+            name = config.name
+            self._known_device_names.add(name)
             
+            # Build display string with device details
+            display_text = self._format_device_display(config)
+            
+            # Store device config for later reference
+            self._device_details[name] = {
+                'config': config,
+                'display_text': display_text
+            }
+            
+            self.combo_source.addItem(display_text)
+
+        # Debug output
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.debug(f"Event log: Updated device list with {len(self._known_device_names)} devices")
+        logger.debug(f"Event log: Known device names: {self._known_device_names}")
+
         # restore selection if possible
         idx = self.combo_source.findText(current)
         if idx >= 0:
             self.combo_source.setCurrentIndex(idx)
         else:
             self.combo_source.setCurrentIndex(0)
-            
+
         self.combo_source.blockSignals(False)
+
+    def _format_device_display(self, config) -> str:
+        """Format device display string with connection details.
+        
+        Examples:
+        - "Device1 (IEC61850 | 192.168.1.100:102)"
+        - "ModbusRTU (Serial | /dev/ttyUSB0@9600)"
+        - "ModbusTCP (TCP | 192.168.1.50:502)"
+        """
+        name = config.name if hasattr(config, 'name') else "Unknown"
+        device_type = config.device_type.value if hasattr(config, 'device_type') else "Unknown"
+        
+        # Build connection detail based on device type and configuration
+        detail = ""
+        
+        # Check for serial-based connections (Modbus RTU, IEC104)
+        if hasattr(config, 'serial_port') and config.serial_port:
+            baudrate = getattr(config, 'serial_baudrate', 9600)
+            detail = f"{config.serial_port}@{baudrate}"
+        # Check for network-based connections
+        elif hasattr(config, 'ip_address') and config.ip_address:
+            ip = config.ip_address
+            port = getattr(config, 'port', None)
+            if port:
+                detail = f"{ip}:{port}"
+            else:
+                detail = ip
+        
+        # Format final display string
+        if detail:
+            return f"{name} ({device_type} | {detail})"
+        else:
+            return f"{name} ({device_type})"
 
     def update_font(self, font_family="Consolas", font_size=9):
         """Update the console font for the event log."""
@@ -398,9 +663,127 @@ class EventLogWidget(QWidget):
         self.is_paused = self.btn_pause.isChecked()
         self.btn_pause.setText("Resume" if self.is_paused else "Pause")
 
-    def _apply_source_filter(self, text):
-        self.source_filter = text
+    def _on_filter_text_changed(self, text):
+        """Handle filter text box changes (Wireshark-style filter)."""
+        self.text_filter = text.strip()
         self._refresh_log_view()
+
+    def _apply_filter_expression(self, event) -> bool:
+        """Parse and apply text filter expression to an event.
+        
+        Supports syntax like:
+        - "error" - case-insensitive keyword search in message
+        - "level:ERROR" - filter by log level
+        - "source:DeviceName" - filter by source
+        - "connection" - search in message
+        - Multiple terms: "error connection" (AND logic)
+        
+        Returns True if event passes filter, False otherwise.
+        """
+        if not self.text_filter:
+            return True  # No filter applied
+        
+        level = event.get('level', '')
+        source = event.get('source', '')
+        message = event.get('message', '')
+        
+        # Parse filter expression
+        terms = self.text_filter.split()
+        
+        for term in terms:
+            term_lower = term.lower()
+            
+            # Parse special filter formats
+            if ':' in term:
+                key, value = term.split(':', 1)
+                key_lower = key.lower()
+                value_lower = value.lower()
+                
+                if key_lower == 'level':
+                    # Filter by level: level:ERROR, level:WARNING, etc.
+                    if level.lower() != value_lower:
+                        return False
+                elif key_lower == 'source':
+                    # Filter by source: source:DeviceName
+                    if value_lower not in source.lower():
+                        return False
+                elif key_lower == 'msg':
+                    # Filter by message content: msg:keyword
+                    if value_lower not in message.lower():
+                        return False
+            else:
+                # Plain text search in all fields (message, source)
+                message_lower = message.lower() if message else ""
+                source_lower = source.lower() if source else ""
+                
+                # Match if term appears in message OR source
+                if not (term_lower in message_lower or term_lower in source_lower):
+                    return False
+        
+        return True
+
+    def _apply_source_filter(self, text):
+        # Extract device name from display text
+        # Display format: "DeviceName (Type | Details)" or "DeviceName (Type)"
+        # If it's one of the special items (All Sources, Application), use as-is
+        if text in ("All Sources", "Application"):
+            self.source_filter = text
+            self.lbl_device_details.setText("")
+        else:
+            # Extract device name: everything before the first " ("
+            if " (" in text:
+                device_name = text.split(" (")[0]
+                self.source_filter = device_name
+            else:
+                self.source_filter = text
+                device_name = text
+            
+            # Update device details label
+            if device_name in self._device_details:
+                detail_info = self._device_details[device_name]
+                config = detail_info['config']
+                detail_text = self._build_device_detail_text(config)
+                self.lbl_device_details.setText(detail_text)
+                # Debug: show what we're filtering for
+                import logging
+                logging.getLogger(__name__).debug(f"Filter set to device: {device_name}")
+            else:
+                self.lbl_device_details.setText("")
+                import logging
+                logging.getLogger(__name__).warning(f"Device '{device_name}' not found in device_details. Known devices: {list(self._device_details.keys())}")
+        
+        self._refresh_log_view()
+
+    def _build_device_detail_text(self, config) -> str:
+        """Build detailed connection information text for display.
+        
+        Returns a formatted string like:
+        "IP: 192.168.1.100, Port: 102, Type: IEC61850"
+        """
+        details = []
+        
+        # Device type
+        if hasattr(config, 'device_type'):
+            details.append(f"Type: {config.device_type.value}")
+        
+        # IP and port for network devices
+        if hasattr(config, 'ip_address') and config.ip_address:
+            details.append(f"IP: {config.ip_address}")
+            if hasattr(config, 'port') and config.port:
+                details.append(f"Port: {config.port}")
+        
+        # Serial port info for serial devices
+        if hasattr(config, 'serial_port') and config.serial_port:
+            baudrate = getattr(config, 'serial_baudrate', 9600)
+            parity = getattr(config, 'serial_parity', 'N')
+            stopbits = getattr(config, 'serial_stopbits', 1)
+            details.append(f"Port: {config.serial_port}@{baudrate},{parity},{int(stopbits)}")
+        
+        # Description if available
+        if hasattr(config, 'description') and config.description:
+            details.append(f"Desc: {config.description}")
+        
+        return " | ".join(details)
 
     def set_event_logger(self, logger: EventLogger):
         """Connects the widget to a core event logger."""
@@ -426,6 +809,11 @@ class EventLogWidget(QWidget):
         """Processes an event from the logger or direct call."""
         if self.is_paused:
             return
+
+        signature = f"{level}|{source}|{message}"
+        if signature == self._last_event_sig:
+            return
+        self._last_event_sig = signature
 
         # Create a display-only event dict if it wasn't already in history
         # (Though usually this will be called via Signal)
@@ -460,22 +848,45 @@ class EventLogWidget(QWidget):
 
         # Source Filtering
         if self.source_filter == "All Sources":
-            pass # Show all
+            pass  # show everything
+
         elif self.source_filter == "Application":
-            # Show specific sources
-            app_sources = ["Main", "AppController", "DeviceManager", "IEC61850Adapter", "EventLog", "SCDImport"]
-            if source not in app_sources:
-                # If source is likely a device name (not in this list), skip
-                if not any(k in str(source) for k in ("Manager", "Main")):
-                    return
-        else:
-            # Specific Device selected
-            if source != self.source_filter:
+            # "Application" means: NOT a device event.
+            # Any source that matches a known device name is excluded.
+            if self._known_device_names and source in self._known_device_names:
                 return
+            # Also exclude packet events (they belong to capture, not application)
+            if level == "PACKET":
+                return
+
+        else:
+            # Specific device selected
+            # Match if source equals device name or contains it in some way
+            device_name = self.source_filter
+            source_str = source if source else ""
+            
+            # Exact match on device name
+            is_match = (source_str == device_name)
+            
+            # Also match if source contains device name (case-insensitive substring match)
+            if not is_match and device_name:
+                source_lower = source_str.lower()
+                device_lower = device_name.lower()
+                # Use substring matching for flexibility
+                is_match = (device_lower in source_lower or source_lower in device_lower)
+            
+            # Skip if no match
+            if not is_match:
+                return
+        
+        # Text filter (Wireshark-style)
+        if not self._apply_filter_expression(event):
+            return
+                
         if level == "ERROR":
             color = "#f48771"  # Red
         elif level == "WARNING":
-            color = "#dcdcaa"  # Yellow
+            color = "#dcdcaa"  # Yellow  
         elif level == "INFO":
             color = "#4fc1ff"  # Bright Cyan - More visible for success messages
         elif level == "DEBUG":

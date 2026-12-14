@@ -9,7 +9,8 @@ class ImportProgressDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Importing SCD...")
-        self.setFixedSize(600, 400)
+        self.resize(600, 400)
+        self.setMinimumSize(480, 300)
         self.setModal(True)
         # Remove close button to force completion
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowCloseButtonHint)

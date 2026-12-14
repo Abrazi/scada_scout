@@ -18,6 +18,7 @@ class SignalsViewWidget(QWidget):
         self.watch_list_manager = watch_list_manager
         self.current_device_name = None  # Track which device's signals we're showing
         self.current_node = None        # Track current node for manual refresh
+        self._open_control_dialogs = []
         # Queue for chunked background reads to keep UI responsive on large selections
         self._read_batch_queue = []  # list of (device_name, signal)
         self._read_batch_timer = None
@@ -134,20 +135,17 @@ class SignalsViewWidget(QWidget):
         # Toolbar
         toolbar = QHBoxLayout()
         self.btn_refresh = QPushButton("Refresh All")
-        self.btn_refresh.setFixedWidth(100)
         self.btn_refresh.clicked.connect(self._on_refresh_clicked)
         toolbar.addWidget(self.btn_refresh)
         
         # Refresh only selected node
         self.btn_refresh_selected = QPushButton("Refresh Selected")
-        self.btn_refresh_selected.setFixedWidth(130)
         self.btn_refresh_selected.clicked.connect(self._on_refresh_selected_clicked)
         self.btn_refresh_selected.setEnabled(False)
         toolbar.addWidget(self.btn_refresh_selected)
 
         # Clear Live Data
         self.btn_clear = QPushButton("Clear Live Data")
-        self.btn_clear.setFixedWidth(120)
         self.btn_clear.clicked.connect(self._on_clear_clicked)
         toolbar.addWidget(self.btn_clear)
         
@@ -163,11 +161,13 @@ class SignalsViewWidget(QWidget):
         self.cmb_filter_col = QComboBox()
         # Populate columns from model
         self.cmb_filter_col.addItems(SignalTableModel.COLUMNS)
-        self.cmb_filter_col.setFixedWidth(160)
+        self.cmb_filter_col.setMinimumWidth(140)
         toolbar.addWidget(QLabel("Filter:"))
         self.txt_filter = QLineEdit()
         self.txt_filter.setPlaceholderText("Filter live data...")
-        self.txt_filter.setFixedWidth(220)
+        self.txt_filter.setMinimumWidth(160)
+        self.txt_filter.setMaximumWidth(320)
+        self.txt_filter.setClearButtonEnabled(True)
         toolbar.addWidget(self.cmb_filter_col)
         toolbar.addWidget(self.txt_filter)
         
@@ -686,16 +686,23 @@ class SignalsViewWidget(QWidget):
         # For Modbus devices, open Modbus-specific control dialog
         from src.models.device_models import DeviceType
         device = self.device_manager.get_device(device_name)
-        if device and device.config.device_type in (DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER):
+        modbus_types = (DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER, 
+                      DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE, 
+                      DeviceType.MODBUS_RTU_SIMULATOR)
+        if device and device.config.device_type in modbus_types:
             from src.ui.dialogs.modbus_control_dialog import ModbusControlDialog
             dlg = ModbusControlDialog(device_name, self.device_manager, self)
             dlg.exec()
             return
 
-        # Fallback to generic IEC control dialog
+        # Fallback to generic IEC control dialog (non-modal)
         from src.ui.dialogs.control_dialog import ControlDialog
         dialog = ControlDialog(device_name, signal, self.device_manager, self)
-        dialog.exec()
+        dialog.setWindowModality(Qt.NonModal)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        self._open_control_dialogs.append(dialog)
+        dialog.destroyed.connect(lambda: self._open_control_dialogs.remove(dialog) if dialog in self._open_control_dialogs else None)
+        dialog.show()
 
 
     def _setup_chart_tab(self):
@@ -710,6 +717,7 @@ class SignalsViewWidget(QWidget):
         self.chart.createDefaultAxes()
         
         self.chart_view = QChartView(self.chart)
+        # self.chart_view = QWidget()
         self.chart_view.setRenderHint(QPainter.Antialiasing)
         
         layout.addWidget(self.chart_view)

@@ -1,15 +1,84 @@
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, 
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
                                 QTableWidgetItem, QPushButton, QSpinBox, QLabel,
-                                QHeaderView, QFileDialog, QMessageBox)
-from PySide6.QtCore import Qt, Signal as QtSignal
+                                QHeaderView, QFileDialog, QMessageBox,
+                                QStyledItemDelegate, QComboBox, QApplication)
+from PySide6.QtCore import Qt, Signal as QtSignal, QTimer
 from PySide6.QtGui import QBrush, QColor
 from src.core.watch_list_manager import WatchListManager, WatchedSignal
 import datetime
-from src.models.device_models import Signal, SignalQuality
+from src.models.device_models import Signal, SignalQuality, ModbusDataType, ModbusEndianness
 import logging
 import re
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Columns that support inline combo-box editing
+# ---------------------------------------------------------------------------
+COL_MODBUS_TYPE  = 4
+COL_ENDIANNESS   = 5
+
+_MODBUS_TYPE_LABELS = [
+    (ModbusDataType.UINT16,   "Unsigned 16-bit"),
+    (ModbusDataType.INT16,    "Signed 16-bit"),
+    (ModbusDataType.HEX16,    "Hex 16-bit"),
+    (ModbusDataType.BINARY16, "Binary 16-bit"),
+    (ModbusDataType.UINT32,   "Unsigned 32-bit"),
+    (ModbusDataType.INT32,    "Signed 32-bit"),
+    (ModbusDataType.FLOAT32,  "Float 32-bit"),
+    (ModbusDataType.UINT64,   "Unsigned 64-bit"),
+    (ModbusDataType.INT64,    "Signed 64-bit"),
+    (ModbusDataType.FLOAT64,  "Double 64-bit"),
+    (ModbusDataType.BOOL,     "Boolean"),
+    (ModbusDataType.BCD16,    "BCD 16-bit"),
+    (ModbusDataType.BCD32,    "BCD 32-bit"),
+    (ModbusDataType.STRING,   "ASCII (Packed)"),
+]
+
+_ENDIANNESS_LABELS = [
+    (ModbusEndianness.BIG_ENDIAN,              "Big-endian (ABCD)"),
+    (ModbusEndianness.LITTLE_ENDIAN,           "Little-endian (CDAB)"),
+    (ModbusEndianness.BIG_ENDIAN_BYTE_SWAP,    "Big-endian byte swap (BADC)"),
+    (ModbusEndianness.LITTLE_ENDIAN_BYTE_SWAP, "Little-endian byte swap (DCBA)"),
+]
+
+
+class _ModbusComboDelegate(QStyledItemDelegate):
+    """Delegate that shows a QComboBox for Modbus Type (col 4) and Endianness (col 5).
+    All other columns are non-editable.
+    """
+    # Emitted when the user commits a change: (row, column, new_enum_value)
+    valueChanged = QtSignal(int, int, object)
+
+    def createEditor(self, parent, option, index):
+        col = index.column()
+        if col == COL_MODBUS_TYPE:
+            cb = QComboBox(parent)
+            for enum_val, label in _MODBUS_TYPE_LABELS:
+                cb.addItem(label, enum_val)
+            return cb
+        if col == COL_ENDIANNESS:
+            cb = QComboBox(parent)
+            for enum_val, label in _ENDIANNESS_LABELS:
+                cb.addItem(label, enum_val)
+            return cb
+        return None  # non-editable
+
+    def setEditorData(self, editor, index):
+        current_text = index.data(Qt.DisplayRole) or ""
+        idx = editor.findText(current_text)
+        if idx >= 0:
+            editor.setCurrentIndex(idx)
+
+    def setModelData(self, editor, model, index):
+        col = index.column()
+        new_val = editor.currentData()
+        new_text = editor.currentText()
+        model.setData(index, new_text, Qt.DisplayRole)
+        self.valueChanged.emit(index.row(), col, new_val)
+
+    def updateEditorGeometry(self, editor, option, index):
+        editor.setGeometry(option.rect)
 
 class WatchListWidget(QWidget):
     """
@@ -22,6 +91,14 @@ class WatchListWidget(QWidget):
         super().__init__(parent)
         self.watch_manager = watch_list_manager
         self.device_manager = device_manager
+        self._open_control_dialogs = []
+        
+        # Throttle UI updates for large watch lists
+        self._pending_row_updates = {}  # watch_id -> (signal, rtt_ms)
+        self._ui_update_timer = QTimer()
+        self._ui_update_timer.timeout.connect(self._process_pending_updates)
+        self._ui_update_timer.setInterval(50)  # Update UI every 50ms max
+        self._ui_update_timer.start()
         
         self._setup_ui()
         self._connect_signals()
@@ -43,6 +120,10 @@ class WatchListWidget(QWidget):
         controls_layout.addWidget(self.interval_spinbox)
         
         controls_layout.addStretch()
+        
+        # Status label for large watch lists
+        self.status_label = QLabel("")
+        controls_layout.addWidget(self.status_label)
         
         # Clear button
         self.btn_clear = QPushButton("Clear All")
@@ -70,14 +151,21 @@ class WatchListWidget(QWidget):
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(True)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table.setSelectionMode(QTableWidget.ExtendedSelection)  # Enable Ctrl/Shift multi-selection
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionMode(QTableWidget.ExtendedSelection)
+        # Allow double-click editing (delegate returns None for non-editable cols)
+        self.table.setEditTriggers(QTableWidget.DoubleClicked)
         
         # Context menu for table
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         
         layout.addWidget(self.table)
+
+        # Inline-edit delegate for Modbus Type and Endianness columns
+        self._combo_delegate = _ModbusComboDelegate(self.table)
+        self._combo_delegate.valueChanged.connect(self._on_inline_type_changed)
+        self.table.setItemDelegate(self._combo_delegate)
+
         # Accept drops from Device Tree
         try:
             self.setAcceptDrops(True)
@@ -172,6 +260,7 @@ class WatchListWidget(QWidget):
         """Connect watch manager signals."""
         self.watch_manager.signal_updated.connect(self._on_signal_updated)
         self.watch_manager.watch_list_changed.connect(self._refresh_table)
+        self.watch_manager.polling_progress.connect(self._on_polling_progress)
         # Listen for variables (DeviceManager bridges core variable events to Qt signals)
         try:
             if hasattr(self, 'device_manager') and getattr(self.device_manager, 'variable_added', None):
@@ -302,7 +391,42 @@ class WatchListWidget(QWidget):
         self.table.item(row, 0).setData(Qt.UserRole, watched.watch_id)
     
     def _on_signal_updated(self, watch_id: str, signal: Signal, response_ms: int | None):
-        """Update a signal's display when its value changes."""
+        """
+        Handle signal update from WatchListManager.
+        Queue updates to prevent UI freeze with large watch lists.
+        """
+        # Store this update in pending queue instead of processing immediately
+        self._pending_row_updates[watch_id] = (signal, response_ms)
+    
+    def _process_pending_updates(self):
+        """Process all pending row updates at once (throttled)."""
+        if not self._pending_row_updates:
+            return
+        
+        # Disable sorting during batch update for performance
+        sorting_enabled = self.table.isSortingEnabled()
+        if sorting_enabled:
+            self.table.setSortingEnabled(False)
+        
+        # Temporarily block signals to reduce overhead
+        self.table.blockSignals(True)
+        
+        try:
+            # Process all pending updates
+            for watch_id, (signal, response_ms) in self._pending_row_updates.items():
+                self._update_table_row(watch_id, signal, response_ms)
+            
+        finally:
+            # Re-enable signals and sorting
+            self.table.blockSignals(False)
+            if sorting_enabled:
+                self.table.setSortingEnabled(True)
+            
+            # Clear pending updates
+            self._pending_row_updates.clear()
+    
+    def _update_table_row(self, watch_id: str, signal: Signal, response_ms: int | None):
+        """Update a single table row (called from batched processor)."""
         # Find the row
         for row in range(self.table.rowCount()):
             item = self.table.item(row, 0)
@@ -384,6 +508,55 @@ class WatchListWidget(QWidget):
     def _on_interval_changed(self, value: int):
         """Handle poll interval change."""
         self.watch_manager.set_poll_interval(value)
+
+    def _on_inline_type_changed(self, row: int, col: int, new_enum_val):
+        """Called when the user picks a new Modbus Type or Endianness in the table.
+
+        Updates the underlying signal object and immediately triggers a re-read
+        so the Value column reflects the new interpretation.
+        """
+        try:
+            # Identify which watched signal owns this row
+            item = self.table.item(row, 0)
+            if not item:
+                return
+            watch_id = item.data(Qt.UserRole)
+            if not watch_id:
+                return
+
+            watched = self.watch_manager.get_watched(watch_id)
+            if not watched:
+                return
+
+            signal = watched.signal
+
+            if col == COL_MODBUS_TYPE and isinstance(new_enum_val, ModbusDataType):
+                signal.modbus_data_type = new_enum_val
+                logger.debug(f"Set modbus_data_type={new_enum_val} for {watch_id}")
+
+            elif col == COL_ENDIANNESS and isinstance(new_enum_val, ModbusEndianness):
+                signal.modbus_endianness = new_enum_val
+                logger.debug(f"Set modbus_endianness={new_enum_val} for {watch_id}")
+
+            else:
+                return
+
+            # Force an immediate re-read so Value updates instantly
+            if self.device_manager:
+                protocol = self.device_manager.get_protocol(watched.device_name)
+                if protocol and getattr(protocol, 'connected', False):
+                    # Enqueue via the normal worker path (non-blocking)
+                    self.device_manager.read_signal(watched.device_name, signal)
+
+        except Exception:
+            logger.exception("Failed to apply inline Modbus type/endianness change")
+
+    def _on_polling_progress(self, current: int, total: int):
+        """Show polling progress for large watch lists."""
+        if total > 100:
+            self.status_label.setText(f"Polling: {current}/{total}")
+        else:
+            self.status_label.setText("")
     
     def _on_clear_clicked(self):
         """Handle clear all button."""
@@ -688,14 +861,21 @@ class WatchListWidget(QWidget):
         try:
             from src.models.device_models import DeviceType
             device = self.device_manager.get_device(device_name)
-            if device and device.config.device_type in (DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER):
+            modbus_types = (DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER, 
+                          DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE, 
+                          DeviceType.MODBUS_RTU_SIMULATOR)
+            if device and device.config.device_type in modbus_types:
                 from src.ui.widgets.modbus_write_dialog import ModbusWriteDialog
                 dlg = ModbusWriteDialog(signal, self.device_manager, device_name, self)
                 dlg.exec()
             else:
                 from src.ui.dialogs.control_dialog import ControlDialog
                 dlg = ControlDialog(device_name, signal, self.device_manager, self)
-                dlg.exec()
+                dlg.setWindowModality(Qt.NonModal)
+                dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+                self._open_control_dialogs.append(dlg)
+                dlg.destroyed.connect(lambda: self._open_control_dialogs.remove(dlg) if dlg in self._open_control_dialogs else None)
+                dlg.show()
         except Exception:
             logger.exception("Failed to open control dialog from watch list")
     

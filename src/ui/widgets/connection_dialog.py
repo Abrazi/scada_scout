@@ -1,16 +1,17 @@
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QLineEdit, QComboBox, 
-                                 QDialogButtonBox, QMessageBox, QPushButton, QHBoxLayout, 
-                                 QFileDialog, QListWidget, QLabel, QMenu, QStackedWidget, 
-                                 QCheckBox, QDoubleSpinBox, QSpinBox)
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QLineEdit, QComboBox,
+                               QDialogButtonBox, QMessageBox, QPushButton, QHBoxLayout,
+                               QFileDialog, QListWidget, QLabel, QMenu, QStackedWidget,
+                               QCheckBox, QDoubleSpinBox, QSpinBox, QGroupBox)
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QGuiApplication
 import platform
+from typing import Optional
 import psutil
 import socket
 import os
 import tempfile
 import logging
-from src.models.device_models import DeviceConfig, DeviceType
+from src.models.device_models import DeviceConfig, DeviceType, DeviceRole, infer_device_role
 from src.utils.archive_utils import ArchiveExtractor
 
 logger = logging.getLogger(__name__)
@@ -19,9 +20,10 @@ class ConnectionDialog(QDialog):
     """
     Dialog to input connection details (IP, Port, Protocol).
     """
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, role_default: DeviceRole = None, connect_immediately_default: Optional[bool] = None, preset_device_type: DeviceType = None):
         super().__init__(parent)
-        self.setWindowTitle("🔌 Connect to Device")
+        # Architectural: unified Add Device dialog (role-aware, protocol-agnostic).
+        self.setWindowTitle("Add Device")
         # Scale dialog size for Windows DPI and available screen size
         base_width, base_height = 850, 650
         min_width, min_height = 750, 580
@@ -81,22 +83,47 @@ class ConnectionDialog(QDialog):
         self.port_input = QLineEdit("102") # Default IEC 61850 port
         
         self.type_input = QComboBox()
-        self.type_input.addItem(DeviceType.IEC61850_IED.value, DeviceType.IEC61850_IED)
-        self.type_input.addItem(DeviceType.IEC104_RTU.value, DeviceType.IEC104_RTU)
-        self.type_input.addItem(DeviceType.MODBUS_TCP.value, DeviceType.MODBUS_TCP)
-        self.type_input.addItem(DeviceType.MODBUS_SERVER.value, DeviceType.MODBUS_SERVER)
-        # OPC (opt-in) — appears in the Connect dialog so users can add OPC UA devices
-        from src.models.device_models import DeviceType as _DT
-        try:
-            self.type_input.addItem(DeviceType.OPC_UA_CLIENT.value, DeviceType.OPC_UA_CLIENT)
-            self.type_input.addItem(DeviceType.OPC_UA_SERVER.value, DeviceType.OPC_UA_SERVER)
-        except Exception:
-            # If DeviceType wasn't updated for some reason, ignore silently
-            pass
 
-        # Update default port based on selection
+        # Role selector (offline/client/server)
+        self.role_input = QComboBox()
+        self.role_input.addItem(DeviceRole.OFFLINE.value, DeviceRole.OFFLINE)
+        self.role_input.addItem(DeviceRole.CLIENT.value, DeviceRole.CLIENT)
+        self.role_input.addItem(DeviceRole.SERVER.value, DeviceRole.SERVER)
+
+        # Device type options per role
+        self._role_device_types = {
+            DeviceRole.CLIENT: [
+                DeviceType.IEC61850_IED,
+                DeviceType.IEC104_RTU,
+                DeviceType.MODBUS_TCP,
+                DeviceType.MODBUS_RTU_MASTER,
+                DeviceType.OPC_UA_CLIENT,
+            ],
+            DeviceRole.SERVER: [
+                DeviceType.IEC61850_SERVER,
+                DeviceType.MODBUS_SERVER,
+                DeviceType.MODBUS_RTU_SLAVE,
+                DeviceType.MODBUS_RTU_SIMULATOR,
+                DeviceType.OPC_UA_SERVER,
+            ],
+            DeviceRole.OFFLINE: [
+                DeviceType.IEC61850_IED,
+                DeviceType.IEC61850_SERVER,
+                DeviceType.IEC104_RTU,
+                DeviceType.MODBUS_TCP,
+                DeviceType.MODBUS_SERVER,
+                DeviceType.MODBUS_RTU_MASTER,
+                DeviceType.MODBUS_RTU_SLAVE,
+                DeviceType.MODBUS_RTU_SIMULATOR,
+                DeviceType.OPC_UA_CLIENT,
+                DeviceType.OPC_UA_SERVER,
+            ],
+        }
+
+        # Update defaults based on selection
         self.type_input.currentTextChanged.connect(self._on_type_changed)
         self.type_input.currentTextChanged.connect(self._update_form_labels)
+        self.role_input.currentTextChanged.connect(self._on_role_changed)
         
         
         # SCD File Selection
@@ -131,6 +158,46 @@ class ConnectionDialog(QDialog):
         self.unit_id_input.setRange(1, 255)
         self.unit_id_input.setValue(1)
         self.unit_id_label = QLabel("Slave ID (Unit ID):")
+        
+        # Modbus RTU Serial Configuration
+        self.serial_port_combo = QComboBox()
+        self.serial_port_combo.setEditable(True)
+        self.serial_port_combo.setPlaceholderText("Select or enter port...")
+        self.refresh_ports_btn = QPushButton("🔄 Refresh")
+        self.refresh_ports_btn.setMaximumWidth(100)
+        self.refresh_ports_btn.clicked.connect(self._refresh_serial_ports)
+        
+        self.serial_port_layout = QHBoxLayout()
+        self.serial_port_layout.addWidget(self.serial_port_combo)
+        self.serial_port_layout.addWidget(self.refresh_ports_btn)
+        self.serial_port_label = QLabel("Serial Port:")
+        
+        self.baud_rate_combo = QComboBox()
+        self.baud_rate_combo.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.baud_rate_combo.setCurrentText("9600")
+        self.baud_rate_combo.setEditable(True)
+        self.baud_rate_label = QLabel("Baud Rate:")
+        
+        self.data_bits_combo = QComboBox()
+        self.data_bits_combo.addItems(["7", "8"])
+        self.data_bits_combo.setCurrentText("8")
+        self.data_bits_label = QLabel("Data Bits:")
+        
+        self.parity_combo = QComboBox()
+        self.parity_combo.addItems(["None (N)", "Even (E)", "Odd (O)"])
+        self.parity_combo.setCurrentIndex(0)
+        self.parity_label = QLabel("Parity:")
+        
+        self.stop_bits_combo = QComboBox()
+        self.stop_bits_combo.addItems(["1", "1.5", "2"])
+        self.stop_bits_combo.setCurrentText("1")
+        self.stop_bits_label = QLabel("Stop Bits:")
+        
+        self.rtu_transport_combo = QComboBox()
+        self.rtu_transport_combo.addItems(["Serial (RS-485/USB)", "RTU over TCP"])
+        self.rtu_transport_combo.setCurrentIndex(0)
+        self.rtu_transport_combo.currentIndexChanged.connect(self._on_rtu_transport_changed)
+        self.rtu_transport_label = QLabel("Transport:")
 
         # Polling Settings
         self.poll_layout = QHBoxLayout()
@@ -149,6 +216,7 @@ class ConnectionDialog(QDialog):
         self.form.addRow("Device Name:", self.name_input)
         self.form.addRow("Description:", self.desc_input)
         self.form.addRow("Folder:", self.folder_input)
+        self.form.addRow("Role:", self.role_input)
         
         # Store label reference to avoid layout.labelForField issues
         self.ip_label = QLabel("IP Address:")
@@ -157,7 +225,19 @@ class ConnectionDialog(QDialog):
         
         self.form.addRow("Port:", self.port_input)
         self.form.addRow("Protocol:", self.type_input)
+
+        # Startup behavior (connect/start) is role-sensitive
+        self.connect_immediately_checkbox = QCheckBox("Connect immediately")
+        self.form.addRow("Startup:", self.connect_immediately_checkbox)
         self.form.addRow(self.unit_id_label, self.unit_id_input)
+        
+        # RTU Configuration rows
+        self.form.addRow(self.rtu_transport_label, self.rtu_transport_combo)
+        self.form.addRow(self.serial_port_label, self.serial_port_layout)
+        self.form.addRow(self.baud_rate_label, self.baud_rate_combo)
+        self.form.addRow(self.data_bits_label, self.data_bits_combo)
+        self.form.addRow(self.parity_label, self.parity_combo)
+        self.form.addRow(self.stop_bits_label, self.stop_bits_combo)
         
         # Store label reference for Modbus Config
         self.modbus_config_row_label = QLabel("Modbus Config (Optional):")
@@ -167,8 +247,25 @@ class ConnectionDialog(QDialog):
         # OPC endpoint row (inserted near SCD since it's protocol-specific)
         self.form.addRow(self.opc_endpoint_label, self.opc_endpoint_input)
         self.form.addRow("Polling:", self.poll_layout)
+
+        # Register mapping (optional)
+        self.map_group = QGroupBox("Register Mapping (Optional)")
+        map_layout = QVBoxLayout(self.map_group)
+        map_btn_layout = QHBoxLayout()
+        self.btn_import_map = QPushButton("Import Map (CSV/JSON)...")
+        self.btn_import_map.clicked.connect(self._load_modbus_config)
+        map_btn_layout.addWidget(self.btn_import_map)
+        self.btn_edit_map = QPushButton("Edit Map...")
+        self.btn_edit_map.clicked.connect(self._edit_register_map)
+        map_btn_layout.addWidget(self.btn_edit_map)
+        map_btn_layout.addStretch()
+        map_layout.addLayout(map_btn_layout)
+        self.lbl_map_status = QLabel("No register map configured (will use default scan)")
+        self.lbl_map_status.setWordWrap(True)
+        map_layout.addWidget(self.lbl_map_status)
         
         self.layout.addLayout(self.form)
+        self.layout.addWidget(self.map_group)
         
         # IP History
         self.layout.addWidget(QLabel("Recent Connections:"))
@@ -194,6 +291,30 @@ class ConnectionDialog(QDialog):
         
         # Internal state
         self.modbus_register_maps = []
+
+        # Default role/device type for entry point presets
+        if preset_device_type is not None and role_default is None:
+            role_default = infer_device_role(preset_device_type)
+        if role_default is None:
+            role_default = DeviceRole.CLIENT
+
+        self._set_role(role_default, preset_device_type)
+
+        # Preset protocol-specific defaults
+        if preset_device_type in (DeviceType.OPC_UA_CLIENT, DeviceType.OPC_UA_SERVER):
+            if not self.opc_endpoint_input.text().strip():
+                if preset_device_type == DeviceType.OPC_UA_CLIENT:
+                    self.opc_endpoint_input.setText("opc.tcp://127.0.0.1:4840")
+                else:
+                    self.opc_endpoint_input.setText("opc.tcp://0.0.0.0:4840")
+
+        # Default connect/start behavior (Client auto-connect by default)
+        if connect_immediately_default is None:
+            connect_immediately_default = (role_default == DeviceRole.CLIENT)
+        self.connect_immediately_checkbox.setChecked(connect_immediately_default)
+        
+        # Initialize serial ports
+        self._refresh_serial_ports()
         
         # Initialize labels/visibility
         self._update_form_labels(self.type_input.currentText())
@@ -277,6 +398,133 @@ class ConnectionDialog(QDialog):
             print(f"Error getting local IPs: {e}")
             
         self.ip_select.addItems(ips)
+    
+    def _refresh_serial_ports(self):
+        """Refresh the list of available serial ports."""
+        try:
+            from src.protocols.modbus.rtu import list_serial_ports
+            ports = list_serial_ports()
+            
+            # Get current port name (from data, not display text)
+            current_port = self.serial_port_combo.currentData()
+            if current_port is None:
+                current_port = self.serial_port_combo.currentText()
+            
+            self.serial_port_combo.clear()
+            
+            if ports:
+                for port_info in ports:
+                    if isinstance(port_info, tuple) and len(port_info) == 2:
+                        # tuple format: (port_name, description)
+                        port_name, port_desc = port_info
+                        display = f"{port_name} - {port_desc}" if port_desc else port_name
+                        self.serial_port_combo.addItem(display, port_name)
+                    elif isinstance(port_info, dict):
+                        port_name = port_info.get('device', '')
+                        port_desc = port_info.get('description', '')
+                        display = f"{port_name} - {port_desc}" if port_desc else port_name
+                        self.serial_port_combo.addItem(display, port_name)
+                    else:
+                        # Fallback: use string as both display and data
+                        port_str = str(port_info)
+                        self.serial_port_combo.addItem(port_str, port_str)
+                
+                # Restore previous selection if it still exists
+                if current_port:
+                    idx = self.serial_port_combo.findData(current_port)
+                    if idx >= 0:
+                        self.serial_port_combo.setCurrentIndex(idx)
+                    else:
+                        # Try by text as fallback
+                        idx = self.serial_port_combo.findText(current_port)
+                        if idx >= 0:
+                            self.serial_port_combo.setCurrentIndex(idx)
+            else:
+                # No ports found, but allow manual entry
+                self.serial_port_combo.addItem("No ports found - Enter manually", "")
+                logger.info("No serial ports found")
+        except Exception as e:
+            logger.error(f"Failed to refresh serial ports: {e}")
+            self.serial_port_combo.clear()
+            self.serial_port_combo.addItem("Error listing ports - Enter manually", "")
+    
+    def _on_rtu_transport_changed(self):
+        """Handle RTU transport type changes."""
+        transport = self.rtu_transport_combo.currentText()
+        use_serial = "Serial" in transport
+        
+        # Show/hide serial configuration
+        self.serial_port_label.setVisible(use_serial)
+        self.serial_port_combo.setVisible(use_serial)
+        self.refresh_ports_btn.setVisible(use_serial)
+        self.baud_rate_label.setVisible(use_serial)
+        self.baud_rate_combo.setVisible(use_serial)
+        self.data_bits_label.setVisible(use_serial)
+        self.data_bits_combo.setVisible(use_serial)
+        self.parity_label.setVisible(use_serial)
+        self.parity_combo.setVisible(use_serial)
+        self.stop_bits_label.setVisible(use_serial)
+        self.stop_bits_combo.setVisible(use_serial)
+        
+        # Show/hide IP/Port for RTU over TCP
+        self.ip_label.setVisible(not use_serial)
+        self.ip_container.setVisible(not use_serial)
+        self.port_input.setVisible(not use_serial)
+        for i in range(self.form.count()):
+            label = self.form.itemAt(i, QFormLayout.LabelRole)
+            if label and label.widget() and label.widget().text() == "Port:":
+                label.widget().setVisible(not use_serial)
+
+    def _set_type_options(self, device_types, preferred: Optional[DeviceType] = None):
+        """Replace protocol choices based on role selection."""
+        current = preferred or self.type_input.currentData()
+        self.type_input.blockSignals(True)
+        self.type_input.clear()
+        for dt in device_types:
+            self.type_input.addItem(dt.value, dt)
+        if current in device_types:
+            idx = self.type_input.findData(current)
+            if idx >= 0:
+                self.type_input.setCurrentIndex(idx)
+        elif device_types:
+            self.type_input.setCurrentIndex(0)
+        self.type_input.blockSignals(False)
+        self._on_type_changed()
+        self._update_form_labels(self.type_input.currentText())
+
+    def _set_role(self, role: DeviceRole, preferred_device_type: Optional[DeviceType] = None):
+        """Apply role selection and update available protocol types."""
+        idx = self.role_input.findData(role)
+        if idx >= 0:
+            self.role_input.blockSignals(True)
+            self.role_input.setCurrentIndex(idx)
+            self.role_input.blockSignals(False)
+        self._set_type_options(self._role_device_types.get(role, []), preferred_device_type)
+        self._update_startup_controls(role)
+
+    def _update_startup_controls(self, role: DeviceRole):
+        """Role-specific startup control labeling/visibility."""
+        if role == DeviceRole.SERVER:
+            self.connect_immediately_checkbox.setText("Start server immediately")
+            self.connect_immediately_checkbox.setVisible(True)
+        elif role == DeviceRole.CLIENT:
+            self.connect_immediately_checkbox.setText("Connect immediately")
+            self.connect_immediately_checkbox.setVisible(True)
+        else:
+            self.connect_immediately_checkbox.setVisible(False)
+
+    def _on_role_changed(self):
+        role = self.role_input.currentData()
+        self._set_type_options(self._role_device_types.get(role, []))
+        self._update_startup_controls(role)
+
+        # Offline defaults (kept editable for later online transition)
+        if role == DeviceRole.OFFLINE:
+            if not self.ip_input.text().strip():
+                self.ip_input.setText("127.0.0.1")
+            current_port = self.port_input.text().strip()
+            if not current_port or current_port in ("102", "2404", "502", "5020", "4840"):
+                self.port_input.setText("0")
 
     def _on_type_changed(self):
         # Auto-set standard ports
@@ -287,6 +535,11 @@ class ConnectionDialog(QDialog):
             self.port_input.setText("502")
         elif dt == DeviceType.MODBUS_SERVER:
             self.port_input.setText("5020")
+        elif dt in (DeviceType.OPC_UA_CLIENT, DeviceType.OPC_UA_SERVER):
+            self.port_input.setText("4840")
+        elif dt in [DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE, DeviceType.MODBUS_RTU_SIMULATOR]:
+            # RTU over TCP uses port 502 by default
+            self.port_input.setText("502")
         else:
             self.port_input.setText("102")
 
@@ -389,6 +642,10 @@ class ConnectionDialog(QDialog):
         """Pre-fills the dialog with existing config."""
         self.blockSignals(True)
         self.type_input.blockSignals(True)
+
+        # Role drives available protocol choices
+        role = getattr(config, 'device_role', None) or infer_device_role(config.device_type)
+        self._set_role(role, preferred_device_type=config.device_type)
         
         index = self.type_input.findData(config.device_type)
         if index >= 0:
@@ -424,40 +681,39 @@ class ConnectionDialog(QDialog):
             pass            
         self.chk_polling.setChecked(config.polling_enabled)
         self.spin_interval.setValue(config.poll_interval)
-        self.unit_id_input.setValue(config.modbus_unit_id)
+        # For RTU devices, prefer rtu_slave_address over modbus_unit_id
+        if hasattr(config, 'rtu_slave_address') and config.rtu_slave_address != 1:
+            self.unit_id_input.setValue(config.rtu_slave_address)
+        else:
+            self.unit_id_input.setValue(config.modbus_unit_id)
+        
+        # RTU Configuration
+        if hasattr(config, 'rtu_transport') and config.rtu_transport:
+            idx = 0 if config.rtu_transport == 'serial' else 1
+            self.rtu_transport_combo.setCurrentIndex(idx)
+        if hasattr(config, 'serial_port') and config.serial_port:
+            # Try to find by data first, then by text, finally set as editable text
+            idx = self.serial_port_combo.findData(config.serial_port)
+            if idx >= 0:
+                self.serial_port_combo.setCurrentIndex(idx)
+            else:
+                idx = self.serial_port_combo.findText(config.serial_port)
+                if idx >= 0:
+                    self.serial_port_combo.setCurrentIndex(idx)
+                else:
+                    self.serial_port_combo.setEditText(config.serial_port)
+        if hasattr(config, 'serial_baudrate') and config.serial_baudrate:
+            self.baud_rate_combo.setEditText(str(config.serial_baudrate))
+        if hasattr(config, 'serial_bytesize') and config.serial_bytesize:
+            self.data_bits_combo.setCurrentText(str(config.serial_bytesize))
+        if hasattr(config, 'serial_parity') and config.serial_parity:
+            parity_map = {'N': 0, 'E': 1, 'O': 2}
+            self.parity_combo.setCurrentIndex(parity_map.get(config.serial_parity, 0))
+        if hasattr(config, 'serial_stopbits') and config.serial_stopbits:
+            self.stop_bits_combo.setCurrentText(str(config.serial_stopbits))
         
         self.type_input.blockSignals(False)
         self.blockSignals(False)
-
-    def get_config(self) -> DeviceConfig:
-        try:
-            port = int(self.port_input.text())
-        except ValueError:
-            port = 102
-            
-        # Get IP from active widget
-        if self.ip_container.currentWidget() == self.ip_select:
-            ip = self.ip_select.currentText()
-        else:
-            ip = self.ip_input.text()
-            
-        # Get name from input or generate if empty
-        name = self.name_input.text().strip()
-        if not name:
-            name = f"IED_{ip.replace('.', '_')}"
-            
-        return DeviceConfig(
-            name=name,
-            description=self.desc_input.text(),
-            folder=self.folder_input.text(),
-            ip_address=ip,
-            port=port,
-            device_type=self.type_input.currentData(),
-            scd_file_path=self.scd_input.text() if self.scd_input.text() else None,
-            polling_enabled=self.chk_polling.isChecked(),
-            poll_interval=self.spin_interval.value(),
-            modbus_unit_id=self.unit_id_input.value()
-        )
 
     def _update_form_labels(self, type_text):
         """Dynamic label updates based on device type."""
@@ -483,7 +739,18 @@ class ConnectionDialog(QDialog):
              self.ip_container.setCurrentWidget(self.ip_input)
         
         # Show/Hide Unit ID based on protocol
-        is_modbus = device_type in [DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER]
+        try:
+            is_modbus = device_type in [
+                DeviceType.MODBUS_TCP,
+                DeviceType.MODBUS_SERVER,
+                DeviceType.MODBUS_RTU_MASTER,
+                DeviceType.MODBUS_RTU_SLAVE,
+                DeviceType.MODBUS_RTU_SIMULATOR,
+            ]
+        except Exception:
+            is_modbus = device_type in [DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER,
+                                       DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE,
+                                       DeviceType.MODBUS_RTU_SIMULATOR]
         self.unit_id_input.setVisible(is_modbus)
         self.unit_id_label.setVisible(is_modbus)
         
@@ -491,6 +758,46 @@ class ConnectionDialog(QDialog):
         self.modbus_config_row_label.setVisible(is_modbus)
         self.modbus_config_input.setVisible(is_modbus)
         self.modbus_browse_btn.setVisible(is_modbus)
+        self.map_group.setVisible(is_modbus)
+        
+        # Show/Hide RTU Configuration based on protocol
+        try:
+            is_rtu = device_type in [DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE, 
+                                    DeviceType.MODBUS_RTU_SIMULATOR]
+        except Exception as e:
+            logger.debug(f"Exception checking RTU: {e}")
+            is_rtu = False
+        
+        self.rtu_transport_label.setVisible(is_rtu)
+        self.rtu_transport_combo.setVisible(is_rtu)
+        self.serial_port_label.setVisible(is_rtu)
+        self.serial_port_combo.setVisible(is_rtu)
+        self.refresh_ports_btn.setVisible(is_rtu)
+        self.baud_rate_label.setVisible(is_rtu)
+        self.baud_rate_combo.setVisible(is_rtu)
+        self.data_bits_label.setVisible(is_rtu)
+        self.data_bits_combo.setVisible(is_rtu)
+        self.parity_label.setVisible(is_rtu)
+        self.parity_combo.setVisible(is_rtu)
+        self.stop_bits_label.setVisible(is_rtu)
+        self.stop_bits_combo.setVisible(is_rtu)
+        
+        # Hide IP/Port for Serial RTU transport
+        if is_rtu:
+            transport = self.rtu_transport_combo.currentText()
+            use_serial = "Serial" in transport
+            self.ip_label.setVisible(not use_serial)
+            self.ip_container.setVisible(not use_serial)
+            self.port_input.setVisible(not use_serial)
+            for i in range(self.form.count()):
+                label = self.form.itemAt(i, QFormLayout.LabelRole)
+                if label and label.widget() and label.widget().text() == "Port:":
+                    label.widget().setVisible(not use_serial)
+        else:
+            # Restore IP/Port visibility for non-RTU
+            self.ip_label.setVisible(True)
+            self.ip_container.setVisible(True)
+            self.port_input.setVisible(True)
         
         # Show/Hide SCD File based on protocol
         is_iec61850 = device_type == DeviceType.IEC61850_IED
@@ -529,6 +836,7 @@ class ConnectionDialog(QDialog):
             
             # Set the file path in the text field
             self.modbus_config_input.setText(fname)
+            self._update_register_map_status()
             QMessageBox.information(self, "Config Loaded", f"Configuration loaded from {os.path.basename(fname)}")
             
         except Exception as e:
@@ -603,6 +911,7 @@ class ConnectionDialog(QDialog):
                              continue
             
             self.modbus_register_maps = maps
+            self._update_register_map_status()
             if not maps:
                 QMessageBox.warning(self, "Import Warning", "No valid registers found in CSV file.")
                 
@@ -628,6 +937,59 @@ class ConnectionDialog(QDialog):
             
         if 'modbus_register_maps' in data:
             self.modbus_register_maps = [ModbusRegisterMap.from_dict(m) for m in data['modbus_register_maps']]
+        self._update_register_map_status()
+
+    def _update_register_map_status(self):
+        if self.modbus_register_maps:
+            self.lbl_map_status.setText(f"✓ {len(self.modbus_register_maps)} register map(s) configured")
+        else:
+            self.lbl_map_status.setText("No register map configured (will use default scan)")
+
+    def _edit_register_map(self):
+        from src.ui.widgets.modbus_range_dialog import ModbusRangeDialog
+        ip = self.ip_select.currentText() if self.ip_container.currentWidget() == self.ip_select else self.ip_input.text()
+        try:
+            port = int(self.port_input.text())
+        except ValueError:
+            port = 0
+
+        temp_config = DeviceConfig(
+            name=self.name_input.text().strip() or "Modbus_Device",
+            ip_address=ip,
+            port=port,
+            device_type=self.type_input.currentData()
+        )
+        temp_config.poll_interval = self.spin_interval.value()
+        temp_config.modbus_register_maps = list(self.modbus_register_maps)
+
+        dialog = ModbusRangeDialog(temp_config, self)
+        if dialog.exec():
+            self.modbus_register_maps = dialog.get_register_maps()
+            self._update_register_map_status()
+
+    def _get_clean_serial_port(self) -> str:
+        """Extract clean serial port name from combo box.
+        
+        The combo box displays items like 'COM4 - USB Serial Port (COM4)'
+        but pyserial needs just 'COM4'. We try currentData() first (which
+        stores the clean port name), then fall back to parsing the display text.
+        """
+        # currentData() stores the clean port name set by _refresh_serial_ports
+        port = self.serial_port_combo.currentData()
+        if port:
+            return port
+        
+        # Fallback: parse the display text
+        text = self.serial_port_combo.currentText().strip()
+        if not text:
+            return ''
+        
+        # If text contains ' - ', the port name is before the separator
+        if ' - ' in text:
+            port = text.split(' - ')[0].strip()
+            return port
+        
+        return text
 
     def get_config(self) -> DeviceConfig:
         try:
@@ -646,6 +1008,8 @@ class ConnectionDialog(QDialog):
         if not name:
             name = f"IED_{ip.replace('.', '_')}"
             
+        role = self.role_input.currentData() or DeviceRole.CLIENT
+
         config = DeviceConfig(
             name=name,
             description=self.desc_input.text(),
@@ -653,10 +1017,19 @@ class ConnectionDialog(QDialog):
             ip_address=ip,
             port=port,
             device_type=self.type_input.currentData(),
+            device_role=role,
             scd_file_path=self.scd_input.text() if self.scd_input.text() else None,
             polling_enabled=self.chk_polling.isChecked(),
             poll_interval=self.spin_interval.value(),
-            modbus_unit_id=self.unit_id_input.value()
+            modbus_unit_id=self.unit_id_input.value(),
+            # RTU Configuration
+            rtu_transport='serial' if self.rtu_transport_combo.currentIndex() == 0 else 'rtu_over_tcp',
+            rtu_slave_address=self.unit_id_input.value(),
+            serial_port=self._get_clean_serial_port(),
+            serial_baudrate=int(self.baud_rate_combo.currentText()) if self.baud_rate_combo.currentText().isdigit() else 9600,
+            serial_bytesize=int(self.data_bits_combo.currentText()),
+            serial_parity=self.parity_combo.currentText()[0] if self.parity_combo.currentText() else 'N',
+            serial_stopbits=float(self.stop_bits_combo.currentText())
         )
         
         # OPC: include endpoint in protocol_params if provided
@@ -666,7 +1039,25 @@ class ConnectionDialog(QDialog):
                 config.protocol_params['endpoint'] = endpoint_text
 
         # Attach register maps if available and Modbus
-        if config.device_type in [DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER] and self.modbus_register_maps:
+        try:
+            modbus_types = [
+                DeviceType.MODBUS_TCP,
+                DeviceType.MODBUS_SERVER,
+                DeviceType.MODBUS_RTU_MASTER,
+                DeviceType.MODBUS_RTU_SLAVE,
+                DeviceType.MODBUS_RTU_SIMULATOR,
+            ]
+        except Exception:
+            modbus_types = [DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER]
+
+        if config.device_type in modbus_types and self.modbus_register_maps:
             config.modbus_register_maps = self.modbus_register_maps
             
         return config
+
+    def get_connect_immediately(self) -> bool:
+        """Return whether the device should auto-connect/start after add."""
+        role = self.role_input.currentData() or DeviceRole.CLIENT
+        if role == DeviceRole.OFFLINE:
+            return False
+        return bool(self.connect_immediately_checkbox.isChecked())

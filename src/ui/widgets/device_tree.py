@@ -6,10 +6,66 @@ import json
 from typing import Optional, List
 from src.ui.widgets.connection_dialog import ConnectionDialog
 from src.ui.widgets.modbus_inspector_dialog import ModbusInspectorDialog
-from src.models.device_models import DeviceType
+from src.models.device_models import DeviceType, DeviceRole, infer_device_role
 import logging
 
 logger = logging.getLogger(__name__)
+
+class DraggableTreeView(QTreeView):
+    def __init__(self, owner, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._owner = owner
+
+    def startDrag(self, supportedActions):
+        indexes = self.selectionModel().selectedIndexes()
+        # Use only column-0 indexes to avoid duplicates
+        seen = set()
+        items = []
+        for idx in indexes:
+            if idx.column() != 0:
+                continue
+            # Avoid processing the same index twice
+            key = (idx.row(), idx.parent())
+            if key in seen:
+                continue
+            seen.add(key)
+
+            item = self.model().itemFromIndex(idx)
+            if not item:
+                continue
+            data = item.data(Qt.UserRole)
+            # Use _owner to access DeviceTreeWidget methods
+            device_name = self._owner._find_device_for_item(item)
+
+            if data and hasattr(data, 'address'):
+                unique_address = getattr(data, 'unique_address', '')
+                if not unique_address and device_name and getattr(data, 'address', ''):
+                    unique_address = f"{device_name}::{getattr(data, 'address', '')}"
+                items.append({
+                    'device': device_name,
+                    'address': getattr(data, 'address', ''),
+                    'signal_name': getattr(data, 'name', ''),
+                    'unique_address': unique_address
+                })
+            else:
+                # For non-signal items, include node identifier path
+                items.append({
+                    'device': device_name,
+                    'node_name': item.text(),
+                    'type': 'node'
+                })
+
+        if not items:
+            return
+
+        mime = QMimeData()
+        payload = json.dumps(items)
+        mime.setData('application/x-scadascout-signals', QByteArray(payload.encode('utf-8')))
+        mime.setText(payload)
+
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.CopyAction)
 
 class DeviceTreeWidget(QWidget):
     """
@@ -27,11 +83,7 @@ class DeviceTreeWidget(QWidget):
         super().__init__(parent)
         self.device_manager = device_manager
         self.watch_list_manager = watch_list_manager
-        # Suppress selection events triggered programmatically (e.g., refresh/filter)
-        self._suppress_selection_changed = False
-        # Batch loading mode for bulk device additions
-        self._batch_loading = False
-        self._pending_devices = []
+        
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(0, 0, 0, 0)
         
@@ -52,78 +104,23 @@ class DeviceTreeWidget(QWidget):
         filter_layout.addWidget(self.lbl_filter_count)
         self.layout.addLayout(filter_layout)
         
-        # Small subclass to provide custom drag mime payload
-        class DraggableTreeView(QTreeView):
-            def __init__(self, owner, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self._owner = owner
-
-            def startDrag(self, supportedActions):
-                indexes = self.selectionModel().selectedIndexes()
-                # Use only column-0 indexes to avoid duplicates
-                seen = set()
-                items = []
-                for idx in indexes:
-                    if idx.column() != 0:
-                        continue
-                    # Avoid processing the same index twice
-                    key = (idx.row(), idx.parent())
-                    if key in seen:
-                        continue
-                    seen.add(key)
-
-                    item = self.model().itemFromIndex(idx)
-                    if not item:
-                        continue
-                    data = item.data(Qt.UserRole)
-                    device_name = self._owner._find_device_for_item(item)
-
-                    if data and hasattr(data, 'address'):
-                        unique_address = getattr(data, 'unique_address', '')
-                        if not unique_address and device_name and getattr(data, 'address', ''):
-                            unique_address = f"{device_name}::{getattr(data, 'address', '')}"
-                        items.append({
-                            'device': device_name,
-                            'address': getattr(data, 'address', ''),
-                            'signal_name': getattr(data, 'name', ''),
-                            'unique_address': unique_address
-                        })
-                    else:
-                        # For non-signal items, include node identifier path
-                        items.append({
-                            'device': device_name,
-                            'node_name': item.text(),
-                            'type': 'node'
-                        })
-
-                if not items:
-                    return
-
-                mime = QMimeData()
-                payload = json.dumps(items)
-                mime.setData('application/x-scadascout-signals', QByteArray(payload.encode('utf-8')))
-                mime.setText(payload)
-
-                drag = QDrag(self)
-                drag.setMimeData(mime)
-                drag.exec(Qt.CopyAction)
-
+        # from PySide6.QtWidgets import QTreeView
+        # self.tree_view = QTreeView()
         self.tree_view = DraggableTreeView(self)
         self.layout.addWidget(self.tree_view)
         
+        # Initialize attributes needed by methods
+        self._open_control_dialogs = []
+        self._suppress_selection_changed = False
+        self._batch_loading = False
+        self._pending_devices = []
+        
         self._setup_view()
-        self.folder_items = {}  # folder_name -> QStandardItem
-        self.device_items = {}  # device_name -> QStandardItem 
+        
+        self.folder_items = {}
+        self.device_items = {}
         self._setup_model()
         self._connect_signals()
-
-    def clear(self):
-        """Clears all devices and folders from the tree."""
-        self._setup_model(populate=False)
-
-    def add_device(self, device):
-        """Public method to add a device node to the tree."""
-        self._add_device_node(device)
         
         # Connect batch load signals
         self.device_manager.batch_load_started.connect(self.start_batch_load)
@@ -133,10 +130,18 @@ class DeviceTreeWidget(QWidget):
         # Selection and Editing
         self.tree_view.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.model.itemChanged.connect(self._on_item_changed)
-
+        
         # Filter tracking
         self._filter_matches = []
         self._filter_match_index = -1
+
+    def clear(self):
+        """Clears all devices and folders from the tree."""
+        self._setup_model(populate=False)
+
+    def add_device(self, device):
+        """Public method to add a device node to the tree."""
+        self._add_device_node(device)
 
     def keyPressEvent(self, event):
         """Handle keyboard shortcuts."""
@@ -327,12 +332,27 @@ class DeviceTreeWidget(QWidget):
 
     def _setup_view(self):
         """Configures the TreeView appearance."""
+        # Core tree functionality - MUST be set before other settings
+        self.tree_view.setRootIsDecorated(True)  # Show branch lines and expand/collapse icons
+        self.tree_view.setItemsExpandable(True)  # Allow items to be expanded
+        self.tree_view.setExpandsOnDoubleClick(True)  # Double-click to expand
+        self.tree_view.setIndentation(20)  # Set proper indentation for hierarchy
+        self.tree_view.setAnimated(True)  # Smooth expand/collapse animation
+        
+        # Visual settings
         self.tree_view.setAlternatingRowColors(True)
+        self.tree_view.setUniformRowHeights(False)  # Allow variable row heights
+        
+        # Selection and editing
         self.tree_view.setSelectionBehavior(QTreeView.SelectRows)
         self.tree_view.setSelectionMode(QTreeView.ExtendedSelection)  # Enable Ctrl/Shift multi-selection
         self.tree_view.setEditTriggers(QTreeView.DoubleClicked | QTreeView.EditKeyPressed)
+        
+        # Header configuration
         self.tree_view.header().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.tree_view.header().setMinimumSectionSize(120)  # Make cells bigger by default
+        self.tree_view.header().setSectionsMovable(True)
+        self.tree_view.header().setStretchLastSection(True)
         
         # Context Menu
         self.tree_view.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -341,24 +361,22 @@ class DeviceTreeWidget(QWidget):
         # Double-click handler for status column
         self.tree_view.doubleClicked.connect(self._on_double_click)
         
-        header = self.tree_view.header()
-        header.setSectionsMovable(True)
-        header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setStretchLastSection(True)
-        
-        # Make cells bigger by default
-        self.tree_view.setStyleSheet("QTreeView::item { padding: 3px; }")
+        # NO stylesheet - use default Qt styling to ensure branch decorations work
+        # Any custom styling can hide the +/- icons
         
     def _setup_model(self, populate=True):
         """Initializes the model and optionally populates with existing devices."""
         self.model = QStandardItemModel()
-        # Column order (logical): Name, Status, Description, FC, Type
+        # Column order: Name, Status, Description, FC, Type
+        # Name MUST be first (column 0) for tree decorations to show
         self.model.setHorizontalHeaderLabels(["Name", "Status", "Description", "FC", "Type"])
         self.tree_view.setModel(self.model)
 
-        # Keep tree hierarchy on logical column 0, but show Status first visually
-        header = self.tree_view.header()
-        header.moveSection(header.visualIndex(1), 0)
+        # Do NOT move columns - tree decorations only appear on first visual column
+        # The tree hierarchy is in column 0 (Name), so it must stay first visually
+        
+        # Explicitly ensure the tree is configured properly
+        self.tree_view.reset()  # Reset view state
         
         self.folder_items.clear()
         self.device_items.clear()
@@ -420,15 +438,23 @@ class DeviceTreeWidget(QWidget):
                     desc_item = QStandardItem(desc_text)
                     desc_item.setEditable(True)
                     fc_item = QStandardItem("")
-                    type_item = QStandardItem("Device")
+                    role = getattr(device.config, 'device_role', None) or infer_device_role(device.config.device_type)
+                    type_item = QStandardItem(role.value)
                     
                     parent.appendRow([name_item, status_item, desc_item, fc_item, type_item])
                     self.device_items[device.config.name] = name_item
+                    
+                    # If device was added to a folder, expand the folder to show it
+                    if device.config.folder and parent != self.model.invisibleRootItem():
+                        self.tree_view.expand(parent.index())
                     
                     # Add children if discovery happened
                     if device.root_node:
                         for child in device.root_node.children:
                             self._add_node_recursive(name_item, child)
+                        
+                        # Expand the device node to show its children
+                        self.tree_view.expand(name_item.index())
                 finally:
                     self._suppress_selection_changed = False
             
@@ -452,12 +478,14 @@ class DeviceTreeWidget(QWidget):
         # Live signal updates (device_name, Signal)
         try:
             self.device_manager.signal_updated.connect(self._on_signal_updated)
+            # pass
         except Exception:
             # Older versions may not have the signal; ignore
             pass
         
     def _refresh_device_node(self, device_name):
         """Refreshes a device node (re-adds children)."""
+        logger.info(f"Refreshing device '{device_name}'")
         item = self.device_items.get(device_name)
         if item:
             # 1. Capture current selection (if inside this device)
@@ -471,16 +499,34 @@ class DeviceTreeWidget(QWidget):
             
             # 2. Clear children
             if item.rowCount() > 0:
+                logger.info(f"  Clearing {item.rowCount()} existing children")
                 item.removeRows(0, item.rowCount())
             
             # 3. Re-populate
             device = self.device_manager.get_device(device_name)
+            if device:
+                # Update status/description/type to reflect role changes
+                status_item = item.index().siblingAtColumn(1).model().itemFromIndex(item.index().siblingAtColumn(1))
+                desc_item = item.index().siblingAtColumn(2).model().itemFromIndex(item.index().siblingAtColumn(2))
+                type_item = item.index().siblingAtColumn(4).model().itemFromIndex(item.index().siblingAtColumn(4))
+                if status_item:
+                    status_item.setText("🟢" if device.connected else "🔴")
+                if desc_item:
+                    desc_item.setText(device.config.description or device.config.device_type.value)
+                if type_item:
+                    role = getattr(device.config, 'device_role', None) or infer_device_role(device.config.device_type)
+                    type_item.setText(role.value)
+
             if device and device.root_node:
+                child_count = len(device.root_node.children)
+                logger.info(f"  Adding {child_count} children to '{device_name}'")
                 for child in device.root_node.children:
                     self._add_node_recursive(item, child)
             
-            # 4. Auto-expand
+            # 4. Auto-expand and update view
             self.tree_view.expand(item.index())
+            self.tree_view.update(item.index())  # Force view refresh
+            logger.info(f"  Expanded and refreshed device '{device_name}'")
             
             # 5. Restore selection?
             # If the user had the Device itself selected, re-select it.
@@ -524,6 +570,8 @@ class DeviceTreeWidget(QWidget):
         # Row layout: [Name, Status, Description, FC, Type]
         self.model.invisibleRootItem().appendRow([folder_item, QStandardItem(""), desc_item, QStandardItem(""), QStandardItem("")])
         self.folder_items[folder_name] = folder_item
+        
+        logger.info(f"Created folder '{folder_name}' in tree")
         return folder_item
 
     def _add_device_node(self, device):
@@ -532,6 +580,8 @@ class DeviceTreeWidget(QWidget):
         if self._batch_loading:
             self._pending_devices.append(device)
             return
+        
+        logger.info(f"Adding device '{device.config.name}' to tree (folder='{device.config.folder}', has_root_node={device.root_node is not None})")
         
         # Suppress selection events while programmatically adding device
         self._suppress_selection_changed = True
@@ -554,16 +604,41 @@ class DeviceTreeWidget(QWidget):
             desc_item = QStandardItem(desc_text)
             desc_item.setEditable(True)
             fc_item = QStandardItem("")
-            type_item = QStandardItem("Device")
+            role = getattr(device.config, 'device_role', None) or infer_device_role(device.config.device_type)
+            type_item = QStandardItem(role.value)
             
             # Row layout: [Name, Status, Description, FC, Type]
             parent.appendRow([name_item, status_item, desc_item, fc_item, type_item])
             self.device_items[device.config.name] = name_item
             
+            # If device was added to a folder, expand the folder to show it
+            if device.config.folder and parent != self.model.invisibleRootItem():
+                logger.info(f"  Expanding folder '{device.config.folder}' to show device")
+                self.tree_view.expand(parent.index())
+            
+            # Verify item was added
+            logger.info(f"  Device item has {name_item.rowCount()} rows (children)")
+            
             # Recursively add children if discovery happened
             if device.root_node:
+                child_count = len(device.root_node.children)
+                logger.info(f"  Adding {child_count} children to device '{device.config.name}'")
                 for child in device.root_node.children:
                     self._add_node_recursive(name_item, child)
+                
+                logger.info(f"  After adding children, device item has {name_item.rowCount()} rows")
+                
+                # Expand the device node to show its children
+                self.tree_view.expand(name_item.index())
+                logger.info(f"  Expanded device '{device.config.name}' to show children")
+                
+                # Force viewport update to ensure decorations appear
+                self.tree_view.viewport().update()
+            else:
+                logger.info(f"  Device '{device.config.name}' has no root_node yet")
+                
+            # Log tree state
+            logger.info(f"Tree now has {self.model.rowCount()} top-level items")
         finally:
             self._suppress_selection_changed = False
 
@@ -573,6 +648,9 @@ class DeviceTreeWidget(QWidget):
         item_name = QStandardItem(node.name)
         item_name.setEditable(True)
         item_name.setData(node, Qt.UserRole)
+        
+        # Ensure item is selectable and enabled
+        item_name.setFlags(item_name.flags() | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
 
         # Col 1: Status (Empty for nodes)
         status_item = QStandardItem("")
@@ -610,6 +688,11 @@ class DeviceTreeWidget(QWidget):
         if hasattr(node, "signals") and node.signals:
             for sig in node.signals:
                 self._add_signal_node(item_name, sig)
+        
+        # If this item has children, make sure Qt knows it's expandable
+        if item_name.hasChildren():
+            # This shouldn't be necessary, but let's be explicit
+            pass
     
     def _add_signal_node(self, parent_item: QStandardItem, sig):
         """Adds a signal as a child row."""
@@ -694,7 +777,11 @@ class DeviceTreeWidget(QWidget):
             if device.connected:
                 self.device_manager.disconnect_device(device_name)
             else:
-                self.device_manager.connect_device(device_name)
+                role = getattr(device.config, 'device_role', None) or infer_device_role(device.config.device_type)
+                if role == DeviceRole.OFFLINE:
+                    self._prompt_go_online(device_name, connect_after=True)
+                else:
+                    self.device_manager.connect_device(device_name)
                 
             # Bring Event Log to focus to show connection progress
             self.show_event_log_requested.emit()
@@ -741,7 +828,7 @@ class DeviceTreeWidget(QWidget):
             if desc_item is None:
                 desc_item = QStandardItem("")
 
-            val_text = str(getattr(signal, 'value', ''))
+            val_text = self._format_signal_value(signal)
             base_desc = getattr(signal, 'description', '') or ''
             desc_item.setText(f"{base_desc}  Value: {val_text}")
 
@@ -751,19 +838,22 @@ class DeviceTreeWidget(QWidget):
             if quality is not None:
                 try:
                     from src.models.device_models import SignalQuality
+                    from src.ui.theme_manager import get_theme_manager
+                    from src.ui.theme_presets import ColorRole
+                    
+                    theme = get_theme_manager()
+                    
                     if quality == SignalQuality.GOOD:
-                        brush = QBrush(QColor('darkgreen'))
+                        brush = QBrush(QColor(theme.get_color(ColorRole.QUALITY_GOOD)))
                     elif quality == SignalQuality.NOT_CONNECTED:
-                        brush = QBrush(QColor('grey'))
+                        brush = QBrush(QColor(theme.get_color(ColorRole.QUALITY_NOT_CONNECTED)))
                     else:
-                        brush = QBrush(QColor('darkorange'))
+                        brush = QBrush(QColor(theme.get_color(ColorRole.QUALITY_BAD)))
                 except Exception:
                     brush = None
 
             if brush:
                 desc_item.setForeground(brush)
-            else:
-                desc_item.setForeground(QBrush(QColor('black')))
 
             # Apply back to model (respect hierarchical parent)
             parent_index = desc_idx.parent()
@@ -779,6 +869,71 @@ class DeviceTreeWidget(QWidget):
 
         except Exception as e:
             logger.debug(f"DeviceTreeWidget: Failed to update signal in tree: {e}")
+
+    def _format_signal_value(self, signal) -> str:
+        if signal is None or getattr(signal, "value", None) is None:
+            return ""
+
+        num, enum_label = self._extract_numeric_and_enum(signal)
+        if num is not None:
+            hex_str = f"0x{num:X}"
+            if enum_label:
+                return f"{hex_str} ({num}) {enum_label}"
+            return f"{hex_str} ({num})"
+
+        return str(getattr(signal, "value", ""))
+
+    def _is_pos_stval(self, signal) -> bool:
+        addr = (getattr(signal, "address", "") or "").lower()
+        name = (getattr(signal, "name", "") or "").lower()
+        return "pos.stval" in addr or "pos$stval" in addr or ("pos" in addr and name == "stval")
+
+    def _extract_numeric_and_enum(self, signal) -> tuple[Optional[int], Optional[str]]:
+        num = None
+        enum_label = None
+
+        mapping = getattr(signal, "enum_map", None)
+        if not mapping and self._is_pos_stval(signal):
+            mapping = {0: "intermediate", 1: "open", 2: "closed", 3: "bad"}
+
+        val = getattr(signal, "value", None)
+        if isinstance(val, bool):
+            num = int(val)
+        elif isinstance(val, int):
+            num = val
+        elif isinstance(val, float) and val.is_integer():
+            num = int(val)
+        elif isinstance(val, str):
+            text = val.strip()
+            try:
+                if text.lower().startswith("0x"):
+                    num = int(text.split()[0], 16)
+                else:
+                    import re
+                    m = re.search(r"\(([-]?\d+)\)", text)
+                    if m:
+                        num = int(m.group(1))
+                    elif re.fullmatch(r"-?\d+", text):
+                        num = int(text)
+            except Exception:
+                num = None
+
+            if num is None and mapping:
+                for k, v in mapping.items():
+                    if str(v).lower() == text.lower():
+                        num = int(k)
+                        break
+
+            if num is not None and not enum_label:
+                import re
+                m = re.match(r"(.+?)\s*\(\s*[-]?\d+\s*\)", text)
+                if m:
+                    enum_label = m.group(1).strip()
+
+        if num is not None and mapping and num in mapping:
+            enum_label = mapping[num]
+
+        return num, enum_label
 
     def _remove_device_node(self, device_name):
         """Removes a device from the tree."""
@@ -929,7 +1084,7 @@ class DeviceTreeWidget(QWidget):
         if not index.isValid():
             # Background click
             menu = QMenu()
-            add_dev_action = QAction("Add New Device...", self)
+            add_dev_action = QAction("Add Device...", self)
             add_dev_action.triggered.connect(self._add_new_device)
             menu.addAction(add_dev_action)
 
@@ -964,7 +1119,7 @@ class DeviceTreeWidget(QWidget):
                 menu.addAction(copy_action)
                 menu.addSeparator()
 
-            add_dev_action = QAction("Add Device to this Folder...", self)
+            add_dev_action = QAction("Add Device to Folder...", self)
             add_dev_action.triggered.connect(lambda: self._add_new_device(folder=root_item.text()))
             menu.addAction(add_dev_action)
 
@@ -1090,6 +1245,36 @@ class DeviceTreeWidget(QWidget):
             device_name = data
             device = self._resolve_device(device_name, root_item)
             if device:
+                # Automation scripts (Python / IEC 61131)
+                scripts_menu = menu.addMenu("Automation Scripts")
+
+                python_scripts_action = QAction("Python Scripts...", self)
+                python_scripts_action.triggered.connect(lambda: self._open_python_scripts_for_device(device_name))
+                scripts_menu.addAction(python_scripts_action)
+
+                iec61131_scripts_action = QAction("IEC 61131 Scripts...", self)
+                iec61131_scripts_action.triggered.connect(lambda: self._open_iec61131_scripts_for_device(device_name))
+                scripts_menu.addAction(iec61131_scripts_action)
+
+                scripts_menu.addSeparator()
+
+                stop_python_action = QAction("Stop Python Scripts for Device", self)
+                stop_python_action.triggered.connect(lambda: self._stop_device_python_scripts(device_name))
+                scripts_menu.addAction(stop_python_action)
+
+                stop_iec_action = QAction("Stop IEC 61131 Scripts for Device", self)
+                stop_iec_action.triggered.connect(lambda: self._stop_device_iec61131_scripts(device_name))
+                scripts_menu.addAction(stop_iec_action)
+
+                menu.addSeparator()
+
+                # PLC IDE for program development
+                plc_ide_action = QAction("Open PLC IDE...", self)
+                plc_ide_action.triggered.connect(lambda: self._open_plc_ide(device_name))
+                menu.addAction(plc_ide_action)
+
+                menu.addSeparator()
+
                 # IEC 61850: Add switchgear status (XCBR/CSWI/XSWI Pos.stVal) to Watch List
                 if device.config.device_type in (DeviceType.IEC61850_IED, DeviceType.IEC61850_SERVER):
                     switchgear_action = QAction("Add All Switchgear Status to Watch List", self)
@@ -1138,9 +1323,22 @@ class DeviceTreeWidget(QWidget):
                     
                     # Control Switchgear (Global search)
                     control_all_action = QAction("Control Switchgear (Global Discovery)...", self)
-                    control_all_action.triggered.connect(lambda d=device_name, n=device.root_node: self._invoke_switchgear_control_flow(d, n))
+                    control_all_action.triggered.connect(lambda checked=False, d=device_name, n=device.root_node: self._invoke_switchgear_control_flow(d, n))
                     menu.addAction(control_all_action)
                     
+                    menu.addSeparator()
+
+                # IEC 61850 simulation shortcut for existing devices
+                if device.config.device_type in (DeviceType.IEC61850_IED, DeviceType.IEC61850_SERVER):
+                    if device.config.device_type == DeviceType.IEC61850_IED:
+                        sim_label = "Simulate Device..."
+                    else:
+                        sim_label = "Start Simulation"
+                    simulate_action = QAction(sim_label, self)
+                    simulate_action.triggered.connect(lambda: self._simulate_existing_device(device_name))
+                    if device.config.device_type == DeviceType.IEC61850_SERVER and device.connected:
+                        simulate_action.setEnabled(False)
+                    menu.addAction(simulate_action)
                     menu.addSeparator()
 
                 # Discovery mode toggle (existing functionality)
@@ -1163,10 +1361,15 @@ class DeviceTreeWidget(QWidget):
                 
                 # Connect/Disconnect
                 menu.addSeparator()
+                role = getattr(device.config, 'device_role', None) or infer_device_role(device.config.device_type)
                 if device.connected:
                     disc_action = QAction("Disconnect", self)
                     disc_action.triggered.connect(lambda: self.device_manager.disconnect_device(device_name))
                     menu.addAction(disc_action)
+                elif role == DeviceRole.OFFLINE:
+                    go_online_action = QAction("Go Online (Switch to Client)", self)
+                    go_online_action.triggered.connect(lambda: self._prompt_go_online(device_name, connect_after=True))
+                    menu.addAction(go_online_action)
                 else:
                     conn_action = QAction("Connect", self)
                     conn_action.triggered.connect(lambda: self.device_manager.connect_device(device_name))
@@ -1193,16 +1396,15 @@ class DeviceTreeWidget(QWidget):
                     server_action = QAction("Configure Registers...", self)
                     server_action.triggered.connect(lambda: self._show_modbus_slave_dialog(device_name))
                     menu.addAction(server_action)
+                elif device.config.device_type in (DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE, DeviceType.MODBUS_RTU_SIMULATOR):
+                    # RTU devices: Define Address Ranges
+                    range_action = QAction("Define Address Ranges...", self)
+                    range_action.triggered.connect(lambda: self._show_modbus_range_dialog(device_name))
+                    menu.addAction(range_action)
 
                 # Edit and Remove
                 menu.addSeparator()
                 if device.config.device_type == DeviceType.IEC61850_IED:
-                    # Add simulator option
-                    simulate_action = QAction("Start Simulator for this IED...", self)
-                    simulate_action.triggered.connect(lambda: self._start_ied_simulator(device_name))
-                    menu.addAction(simulate_action)
-                    menu.addSeparator()
-                    
                     export_ied_action = QAction("Export Selected IED (.iid/.icd/.scd)...", self)
                     export_ied_action.triggered.connect(lambda: self._trigger_export_selected_ied(device_name))
                     menu.addAction(export_ied_action)
@@ -1411,12 +1613,26 @@ class DeviceTreeWidget(QWidget):
                     read_action.triggered.connect(lambda: self._manual_read_signal(device_name, signal))
                     menu.addAction(read_action)
                     
+                    # Context menu for manual ST injection on simulated servers
+                    device = self._resolve_device(device_name, root_item)
+                    if device and getattr(device.config, 'device_type', None) == DeviceType.IEC61850_SERVER:
+                        inject_action = QAction("Set Value / Inject...", self)
+                        # We use signal as target_node and construct full_address
+                        full_address_sig = f"{device_name}::{signal.address}"
+                        inject_action.triggered.connect(lambda checked=False, d=device_name, n=signal, a=full_address_sig: self._prompt_inject_value(d, n, a))
+                        menu.addAction(inject_action)
+                    
                     # Data Inspector (for Modbus signals only)
                     device = self._resolve_device(device_name, root_item)
                     if device and device.config.device_type in (DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER):
                         inspector_action = QAction("Data Inspector...", self)
                         inspector_action.triggered.connect(lambda: self._show_data_inspector(signal, device_name))
                         menu.addAction(inspector_action)
+                    elif device and device.config.device_type in (DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE, DeviceType.MODBUS_RTU_SIMULATOR):
+                        # For RTU signals: Define Address Range
+                        range_action = QAction("Define Address Range...", self)
+                        range_action.triggered.connect(lambda: self._show_modbus_range_dialog(device_name))
+                        menu.addAction(range_action)
 
                     # Enumeration Inspection
                     enum_action = QAction("Show Enumeration", self)
@@ -1437,11 +1653,12 @@ class DeviceTreeWidget(QWidget):
 
                 # Logical Device specific: Control Switchgear (CSWI Pos.Oper.ctlVal)
                 is_logical_device = bool(device_name and full_address and "/" not in full_address)
+                device = self._resolve_device(device_name, root_item) if device_name else None
+                
                 if is_logical_device:
-                    device = self._resolve_device(device_name, root_item) if device_name else None
                     if device and device.config.device_type in (DeviceType.IEC61850_IED, DeviceType.IEC61850_SERVER):
                         control_switchgear_action = QAction("Control Switchgear...", self)
-                        control_switchgear_action.triggered.connect(lambda d=device_name, n=node: self._invoke_switchgear_control_flow(d, n))
+                        control_switchgear_action.triggered.connect(lambda checked=False, d=device_name, n=node: self._invoke_switchgear_control_flow(d, n))
                         menu.addAction(control_switchgear_action)
                         menu.addSeparator()
                 
@@ -1449,11 +1666,18 @@ class DeviceTreeWidget(QWidget):
                 copy_action.triggered.connect(lambda: self._copy_to_clipboard(full_address))
                 menu.addAction(copy_action)
                 
+                # Context menu for manual ST injection on simulated servers
+                if device and getattr(device.config, 'device_type', None) == DeviceType.IEC61850_SERVER:
+                    inject_action = QAction("Set Value / Inject...", self)
+                    inject_action.triggered.connect(lambda checked=False, d=device_name, n=node, a=full_address: self._prompt_inject_value(d, n, a))
+                    # Optionally only enable if we think it's a DA/ST node or DO, but typically any node address is fine
+                    menu.addAction(inject_action)
+
                 # Add to Live Data
                 if hasattr(self, 'signals_view') and self.signals_view and device_name:
                     menu.addSeparator()
                     live_data_action = QAction("Add to Live Data", self)
-                    live_data_action.triggered.connect(lambda n=node, d=device_name: self._add_node_to_live_data(n, d))
+                    live_data_action.triggered.connect(lambda checked=False, n=node, d=device_name: self._add_node_to_live_data(n, d))
                     menu.addAction(live_data_action)
                 
                 # Expand/Collapse for generic node
@@ -1468,6 +1692,40 @@ class DeviceTreeWidget(QWidget):
         
         if menu.actions():
             menu.exec(self.tree_view.viewport().mapToGlobal(position))
+
+    def _prompt_inject_value(self, device_name: str, target_node, full_address: str):
+        """Prompt user for a value and manually inject it into the simulated server attribute."""
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+
+        # Determine the signal to write to (assume the node itself if it's an attribute)
+        signal = None
+        
+        # If target_node is already a Signal object
+        if hasattr(target_node, 'address') and hasattr(target_node, 'value') and not hasattr(target_node, 'signals'):
+            signal = target_node
+        elif hasattr(target_node, 'signals') and target_node.signals:
+            if len(target_node.signals) == 1:
+                signal = target_node.signals[0]
+            else:
+                # Find the stVal signal if it's a DO
+                signal = next((s for s in target_node.signals if ".stVal" in s.address), None)
+                if not signal and full_address.endswith(".stVal"):
+                    signal = next((s for s in target_node.signals if s.address == full_address.split("::")[-1]), None)
+
+        if not signal:
+            QMessageBox.warning(self, "Injection Error", "Could not determine target signal for injection. Select an attribute node (like stVal).")
+            return
+
+        current_val = getattr(signal, 'value', '')
+        val_str, ok = QInputDialog.getText(self, "Set Value", f"Inject value for {signal.address}:", text=str(current_val))
+        
+        if ok and val_str:
+            success = self.device_manager.write_signal(device_name, signal, val_str)
+            if success:
+                # Immediately poll the value back to reflect UI
+                self._manual_read_signal(device_name, signal)
+            else:
+                QMessageBox.critical(self, "Injection Failed", f"Failed to inject value '{val_str}' into {signal.address}.")
 
     def _invoke_switchgear_control_flow(self, device_name: str, target_node):
         """
@@ -1705,6 +1963,80 @@ class DeviceTreeWidget(QWidget):
         clipboard = QApplication.clipboard()
         clipboard.setText(text)
 
+    def _open_python_scripts_for_device(self, device_name: str):
+        try:
+            from src.ui.dialogs.python_script_dialog import PythonScriptDialog
+            from shiboken6 import isValid
+            
+            dlg = getattr(self, '_python_script_dialog', None)
+            if dlg is None or not isValid(dlg):
+                dlg = PythonScriptDialog(self.device_manager, self)
+                self._python_script_dialog = dlg
+            if not dlg.txt_name.text().strip():
+                dlg.txt_name.setText(f"{device_name}::Script")
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception:
+            logger.exception("Failed to open Python Scripts dialog")
+
+    def _open_iec61131_scripts_for_device(self, device_name: str):
+        try:
+            from src.ui.dialogs.iec61131_script_dialog import IEC61131ScriptDialog
+            from shiboken6 import isValid
+            
+            dlg = getattr(self, '_iec61131_script_dialog', None)
+            if dlg is None or not isValid(dlg):
+                dlg = IEC61131ScriptDialog(self.device_manager, self)
+                self._iec61131_script_dialog = dlg
+            if not dlg.txt_name.text().strip():
+                dlg.txt_name.setText(f"{device_name}::Script")
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception:
+            logger.exception("Failed to open IEC 61131 Scripts dialog")
+
+    def _stop_device_python_scripts(self, device_name: str):
+        try:
+            prefix = f"{device_name}::"
+            running = self.device_manager.list_user_scripts()
+            for name in running:
+                if name.startswith(prefix):
+                    self.device_manager.stop_user_script(name)
+        except Exception:
+            logger.exception("Failed to stop Python scripts for device")
+
+    def _stop_device_iec61131_scripts(self, device_name: str):
+        try:
+            prefix = f"{device_name}::"
+            running = self.device_manager.list_iec61131_scripts()
+            for name in running:
+                if name.startswith(prefix):
+                    self.device_manager.stop_iec61131_script(name)
+        except Exception:
+            logger.exception("Failed to stop IEC 61131 scripts for device")
+
+    def _open_plc_ide(self, device_name: str):
+        """Open PLC IDE for device program development."""
+        try:
+            from src.ui.dialogs.plc_ide_window import PLCIDEWindow
+            from shiboken6 import isValid
+            
+            # Check if IDE is already open for this device
+            ide_attr = f'_plc_ide_{device_name}'
+            dlg = getattr(self, ide_attr, None)
+            
+            if dlg is None or not isValid(dlg):
+                dlg = PLCIDEWindow(self.device_manager, device_name, self)
+                setattr(self, ide_attr, dlg)
+            
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception:
+            logger.exception(f"Failed to open PLC IDE for device {device_name}")
+
     def _add_node_to_live_data(self, node, device_name):
         """Add a node and all its signals to the Live Data view."""
         # Be resilient to being passed a QStandardItem, an index-like object,
@@ -1766,14 +2098,21 @@ class DeviceTreeWidget(QWidget):
             # Use Modbus-specific control UI for Modbus devices
             from src.models.device_models import DeviceType
             device = self.device_manager.get_device(device_name)
-            if device and device.config.device_type in (DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER):
+            modbus_types = (DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER, 
+                          DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE, 
+                          DeviceType.MODBUS_RTU_SIMULATOR)
+            if device and device.config.device_type in modbus_types:
                 from src.ui.widgets.modbus_write_dialog import ModbusWriteDialog
                 dlg = ModbusWriteDialog(signal, self.device_manager, device_name, self)
                 dlg.exec()
             else:
                 from src.ui.dialogs.control_dialog import ControlDialog
                 dlg = ControlDialog(device_name, signal, self.device_manager, self)
-                dlg.exec()
+                dlg.setWindowModality(Qt.NonModal)
+                dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+                self._open_control_dialogs.append(dlg)
+                dlg.destroyed.connect(lambda: self._open_control_dialogs.remove(dlg) if dlg in self._open_control_dialogs else None)
+                dlg.show()
         except Exception:
             logger.exception("Failed to open control dialog")
 
@@ -1964,6 +2303,36 @@ class DeviceTreeWidget(QWidget):
                     detailed_msg
                 )
 
+    def _simulate_existing_device(self, device_name):
+        """Simulate an existing IEC 61850 device from the Device Explorer."""
+        from PySide6.QtWidgets import QMessageBox
+
+        device = self.device_manager.get_device(device_name)
+        if not device:
+            QMessageBox.warning(self, "Error", "Device not found")
+            return
+
+        if device.config.device_type == DeviceType.IEC61850_SERVER:
+            if device.connected:
+                QMessageBox.information(self, "Simulator", "Simulation is already running for this device.")
+                return
+            try:
+                self.device_manager.connect_device(device_name)
+                QMessageBox.information(
+                    self,
+                    "Simulator Starting",
+                    f"Starting IEC 61850 simulator for {device_name}..."
+                )
+            except Exception as e:
+                QMessageBox.critical(self, "Simulation Failed", f"Failed to start simulator:\n{e}")
+            return
+
+        if device.config.device_type != DeviceType.IEC61850_IED:
+            QMessageBox.warning(self, "Error", "Simulation is only available for IEC 61850 devices")
+            return
+
+        self._start_ied_simulator(device_name)
+
     def _show_modbus_range_dialog(self, device_name):
         """Shows the dialog to configure Modbus address ranges."""
         device = self.device_manager.get_device(device_name)
@@ -1992,55 +2361,65 @@ class DeviceTreeWidget(QWidget):
             self.device_manager.save_configuration()
             logger.info(f"Polling {'enabled' if device.config.polling_enabled else 'disabled'} for {device_name}")
 
+    def _prompt_go_online(self, device_name: str, connect_after: bool = True):
+        """Switch Offline devices to Client role before live communication."""
+        from PySide6.QtWidgets import QMessageBox
+        import copy
+
+        device = self.device_manager.get_device(device_name)
+        if not device:
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Go Online",
+            f"'{device_name}' is Offline. Switch to Client role and connect?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        new_config = copy.deepcopy(device.config)
+        new_config.device_role = DeviceRole.CLIENT
+        self.device_manager.update_device_config(new_config)
+        self.device_manager.save_configuration()
+
+        if connect_after:
+            self.device_manager.connect_device(device_name)
+
     def _add_new_device(self, folder: str = ""):
-        """Shows connection dialog to add a new device."""
-        from src.ui.widgets.connection_dialog import ConnectionDialog
-        dialog = ConnectionDialog(self)
-        if folder:
-            # We need to add a way to set folder in ConnectionDialog if we want to pre-fill
-            # For now, let's assume we can pre-set it if we modify ConnectionDialog.
-            # I added folder_input to ConnectionDialog, so I can set it.
-            dialog.folder_input.setText(folder)
-            
-        if dialog.exec():
-            config = dialog.get_config()
-            try:
-                self.device_manager.add_device(config)
-            except Exception as e:
-                from PySide6.QtWidgets import QMessageBox
-                QMessageBox.critical(self, "Error", f"Could not add device: {e}")
+        """Shows unified Add Device dialog."""
+        from src.ui.widgets.add_device_workflow import add_device_via_dialog
+
+        add_device_via_dialog(
+            self,
+            self.device_manager,
+            connect_immediately_default=False,
+            folder=folder,
+        )
 
     def _add_new_device_preselected(self, preset: str, folder: str = ""):
         """Open ConnectionDialog with a preset selection (used by quick-actions).
 
         preset: 'opc_client' | 'opc_server' currently supported.
         """
-        from src.ui.widgets.connection_dialog import ConnectionDialog
-        dlg = ConnectionDialog(self)
-        if folder:
-            dlg.folder_input.setText(folder)
-        # Preselect a protocol type safely (ignore if not present)
-        if preset == 'opc_client':
-            for i in range(dlg.type_input.count()):
-                if dlg.type_input.itemData(i) == getattr(__import__('src.models.device_models', fromlist=['DeviceType']).DeviceType, 'OPC_UA_CLIENT'):
-                    dlg.type_input.setCurrentIndex(i)
-                    break
-            # sensible default endpoint
-            dlg.opc_endpoint_input.setText('opc.tcp://127.0.0.1:4840')
-        elif preset == 'opc_server':
-            for i in range(dlg.type_input.count()):
-                if dlg.type_input.itemData(i) == getattr(__import__('src.models.device_models', fromlist=['DeviceType']).DeviceType, 'OPC_UA_SERVER'):
-                    dlg.type_input.setCurrentIndex(i)
-                    break
-            dlg.opc_endpoint_input.setText('opc.tcp://0.0.0.0:4840')
+        from src.models.device_models import DeviceType as _DT
+        from src.ui.widgets.add_device_workflow import add_device_via_dialog
 
-        if dlg.exec():
-            cfg = dlg.get_config()
-            try:
-                self.device_manager.add_device(cfg)
-            except Exception as e:
-                from PySide6.QtWidgets import QMessageBox
-                QMessageBox.critical(self, "Error", f"Could not add device: {e}")
+        preset_device_type = None
+        if preset == 'opc_client':
+            preset_device_type = _DT.OPC_UA_CLIENT
+        elif preset == 'opc_server':
+            preset_device_type = _DT.OPC_UA_SERVER
+
+        add_device_via_dialog(
+            self,
+            self.device_manager,
+            connect_immediately_default=False,
+            preset_device_type=preset_device_type,
+            folder=folder,
+        )
 
     def _show_add_folder_dialog(self):
         """Simple dialog to get folder name."""

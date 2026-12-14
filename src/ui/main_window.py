@@ -9,7 +9,6 @@ import getpass
 
 from src.ui.widgets.device_tree import DeviceTreeWidget
 from src.ui.widgets.signals_view import SignalsViewWidget
-from src.ui.widgets.connection_dialog import ConnectionDialog
 from src.ui.widgets.scd_import_dialog import SCDImportDialog
 from src.ui.widgets.scrollable_message_box import show_scrollable_error, ScrollableMessageBox
 from src.models.device_models import DeviceType
@@ -31,6 +30,7 @@ from src.ui.widgets.iec61850_simulator_dialog import IEC61850SimulatorDialog
 from src.ui.widgets.connection_progress_dialog import ConnectionProgressDialog
 from src.ui.widgets.import_progress_dialog import ImportProgressDialog
 from src.ui.dialogs.settings_dialog import SettingsDialog
+from src.ui.dialogs.ai_assistant_dialog import AIAssistantDialog
 from src.core.workers import SCDImportWorker
 from src.core.project_manager import ProjectManager
 from src.utils.network_utils import NetworkUtils
@@ -46,40 +46,33 @@ class MainWindow(QMainWindow):
         self.event_logger = event_logger
         self.setWindowTitle("Scada Scout")
         
-        # Scale initial size for Windows DPI and screen size
-        base_width, base_height = 1280, 800
-        min_width, min_height = 1200, 650
-        scale = 1.0
-        try:
-            if platform.system() == "Windows":
-                screen = QGuiApplication.primaryScreen()
-                if screen:
-                    scale = screen.logicalDotsPerInch() / 96.0
-        except Exception:
-            scale = 1.0
-
-        scaled_width = int(base_width * scale)
-        scaled_height = int(base_height * scale)
-        scaled_min_width = int(min_width * scale)
-        scaled_min_height = int(min_height * scale)
-
+        # Initialize Theme Manager
+        from src.ui.theme_manager import get_theme_manager
+        self.theme_manager = get_theme_manager()
+        self.theme_manager.apply_to_application(QApplication.instance())
+        self.theme_manager.theme_changed.connect(self._on_theme_changed)
+        
+        # Store reference to title bar (will be set later)
+        self._title_bar = None
+        
+        # Initial size: 85% of the available screen, capped at 1600x1000.
+        # Sizes are logical pixels; Qt 6 applies the OS DPI scale itself.
+        width, height = 1400, 880
         try:
             screen = QGuiApplication.primaryScreen()
             if screen:
                 avail = screen.availableGeometry()
-                scaled_width = min(scaled_width, int(avail.width() * 0.95))
-                scaled_height = min(scaled_height, int(avail.height() * 0.90))
-                scaled_min_width = min(scaled_min_width, max(800, int(avail.width() * 0.60)))
-                scaled_min_height = min(scaled_min_height, max(500, int(avail.height() * 0.55)))
+                width = max(900, min(1600, int(avail.width() * 0.85)))
+                height = max(600, min(1000, int(avail.height() * 0.85)))
+                width = min(width, avail.width())
+                height = min(height, avail.height())
         except Exception:
             pass
-
-        self.resize(scaled_width, scaled_height)
-        # Set minimum size to ensure all controls fit in two-row layout
-        self.setMinimumSize(scaled_min_width, scaled_min_height)
+        self.resize(width, height)
+        self.setMinimumSize(880, 560)
         
-        # Use standard window with native controls (minimize, maximize, close)
-        # This provides the best user experience with native OS window management
+        # Use frameless window with custom VSCode-style title bar
+        self.setWindowFlags(Qt.Window)
         
         # Force window to be visible and get focus
         self.setAttribute(Qt.WA_ShowWithoutActivating, False)
@@ -87,8 +80,6 @@ class MainWindow(QMainWindow):
         
         # Enable VSCode-style dock behavior
         self.setDockNestingEnabled(True)
-        # Remove empty central widget so docks fill the space proportionally
-        self.setCentralWidget(None)
         
         # Initialize UI Components
         self._setup_ui()
@@ -119,14 +110,44 @@ class MainWindow(QMainWindow):
         # Re-enable dock panels so Device Explorer, Signals, Watch List, and Event Log appear
         self._create_dock_panels()
         
+        # Apply initial menu bar theme
+        self._update_menu_bar_theme()
+        
     def _create_menus(self):
-        # Use standard QMainWindow menu bar for maximum compatibility
-        # Force native menu bar on Windows for proper display
-        menu_bar = self.menuBar()
-        menu_bar.setNativeMenuBar(False)  # Ensure menu displays in window on all platforms
-        self.menu_bar = menu_bar
-        menu_bar.setVisible(True)
-        menu_bar.show()
+        # Use classic OS title bar and standard menu bar
+        from PySide6.QtWidgets import QMenuBar
+        self.menu_bar = QMenuBar(self)
+        self.setMenuBar(self.menu_bar)
+        
+        # Provide a clean central widget for docking
+        from PySide6.QtWidgets import QSizePolicy
+        central_widget = QWidget()
+        central_widget.setObjectName("CentralWorkspace")
+        central_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setCentralWidget(central_widget)
+        # All content lives in dock panels; a hidden central widget lets the
+        # docks use the full window instead of leaving an empty gap in the middle.
+        central_widget.hide()
+
+        # Central placeholder for an empty workspace (icon + short hint).
+        # Keep this as a well-behaved child (prevents stray top-level floating widgets).
+        from PySide6.QtWidgets import QVBoxLayout, QLabel
+        placeholder_layout = QVBoxLayout(central_widget)
+        placeholder_layout.setContentsMargins(0, 0, 0, 0)
+        placeholder_layout.setAlignment(Qt.AlignCenter)
+        self._central_placeholder = QLabel("\n\nNo project open — click Open or New", central_widget)
+        self._central_placeholder.setObjectName('CentralPlaceholder')
+        self._central_placeholder.setAlignment(Qt.AlignCenter)
+        self._central_placeholder.setProperty('class', 'note')
+        self._central_placeholder.setMinimumSize(120, 120)
+        # Use theme icon when available but keep text visible for accessibility
+        self._central_placeholder.setTextFormat(Qt.RichText)
+        self._central_placeholder.setText('<div style="font-size:14pt; color:var(--text-muted)">📄</div><div style="margin-top:8px;">No project open — click <b>Open</b> or <b>New</b></div>')
+        placeholder_layout.addWidget(self._central_placeholder)
+        self._central_placeholder.hide()  # shown only when workspace truly empty
+        
+        # Standard menu bar
+        menu_bar = self.menu_bar
 
         # File Menu
         file_menu = menu_bar.addMenu("&File")
@@ -213,28 +234,36 @@ class MainWindow(QMainWindow):
         exit_action.triggered.connect(self.close)
         file_menu.addAction(exit_action)
         
-        # Connection Menu
-        conn_menu = menu_bar.addMenu("&Connection")
+        # Device Menu
+        device_menu = menu_bar.addMenu("&Device")
         
-        # Connect Action
-        connect_action = QAction("&Connect to Device...", self)
-        connect_action.setStatusTip("Connect to a remote device as client")
-        connect_action.triggered.connect(self._show_connection_dialog)
-        conn_menu.addAction(connect_action)
+        # Add Device Action
+        add_device_action = QAction("&Add Device...", self)
+        add_device_action.setStatusTip("Add a device definition (Offline/Client/Server)")
+        add_device_action.triggered.connect(self._show_connection_dialog)
+        device_menu.addAction(add_device_action)
         
-        conn_menu.addSeparator()
+        device_menu.addSeparator()
         
         # Modbus Slave Server
         slave_server_action = QAction("&Modbus Slave Server...", self)
         slave_server_action.setStatusTip("Start Modbus slave/server for simulation")
         slave_server_action.triggered.connect(self._show_modbus_slave)
-        conn_menu.addAction(slave_server_action)
+        device_menu.addAction(slave_server_action)
         
         # IEC 61850 Simulator
         iec_simulator_action = QAction("&IEC 61850 Simulator...", self)
         iec_simulator_action.setStatusTip("Simulate IEDs from an SCD file")
         iec_simulator_action.triggered.connect(self._show_iec61850_simulator_dialog)
-        conn_menu.addAction(iec_simulator_action)
+        device_menu.addAction(iec_simulator_action)
+        
+        device_menu.addSeparator()
+        
+        # IED Project Manager
+        ied_project_action = QAction("📦 &IED Project Manager...", self)
+        ied_project_action.setStatusTip("Load SCD files and create IED servers with PLC programs")
+        ied_project_action.triggered.connect(self._show_ied_project_dialog)
+        device_menu.addAction(ied_project_action)
         
         # View Menu
         self.view_menu = menu_bar.addMenu("&View")
@@ -255,6 +284,19 @@ class MainWindow(QMainWindow):
         python_scripts_action.setStatusTip("Open the Python script editor")
         python_scripts_action.triggered.connect(self._open_python_script_dialog)
         self.view_menu.addAction(python_scripts_action)
+        
+        script_ide_action = QAction("Script &IDE (Debug)...", self)
+        script_ide_action.setShortcut("Ctrl+Shift+D")
+        script_ide_action.setStatusTip("Open the Script IDE with debugger")
+        script_ide_action.triggered.connect(self._open_script_ide)
+        self.view_menu.addAction(script_ide_action)
+        
+        plc_ide_action = QAction("&PLC IDE (IEC 61131-3)", self)
+        plc_ide_action.setShortcut("Ctrl+Shift+P")
+        plc_ide_action.setStatusTip("Open PLC IDE for IEC 61131-3 program development")
+        plc_ide_action.triggered.connect(self._open_plc_ide_dialog)
+        self.view_menu.addAction(plc_ide_action)
+        
         self.view_menu.addSeparator()
         
         # Settings action
@@ -272,20 +314,87 @@ class MainWindow(QMainWindow):
         
         # Help Menu
         help_menu = menu_bar.addMenu("&Help")
+        
+        # Help Index - Master documentation index
+        help_index_action = QAction("📚 Help &Index...", self)
+        help_index_action.setShortcut("F1")
+        help_index_action.setStatusTip("Complete documentation index with quick access to all guides")
+        help_index_action.triggered.connect(self._open_help_index)
+        help_menu.addAction(help_index_action)
+        
+        help_menu.addSeparator()
+        
+        # AI Assistant
+        ai_assistant_action = QAction("🤖 &AI Assistant...", self)
+        ai_assistant_action.setShortcut("Ctrl+Shift+A")
+        ai_assistant_action.setStatusTip("Ask AI for protocol analysis and troubleshooting")
+        ai_assistant_action.triggered.connect(self._show_ai_assistant)
+        help_menu.addAction(ai_assistant_action)
+        
+        help_menu.addSeparator()
 
-        # Open project documentation (README.md). Falls back to docs/*.md if README not present.
+        # Main Documentation
         open_docs_action = QAction("&Documentation (README)...", self)
-        open_docs_action.setShortcut("F1")
+        open_docs_action.setShortcut("Shift+F1")
         open_docs_action.setStatusTip("Open project documentation (README.md)")
         open_docs_action.triggered.connect(self._open_help_file)
         help_menu.addAction(open_docs_action)
+        
+        help_menu.addSeparator()
+        
+        # Scripting Guides
         scripting_guide_action = QAction("&Scripting Guide...", self)
-        scripting_guide_action.setStatusTip("Open the Scripting Guide (docs/script_user_guide.md)")
-        # Use a distinct shortcut so F1 remains dedicated to the main Documentation action
-        scripting_guide_action.setShortcut("Shift+F1")
+        scripting_guide_action.setStatusTip("Open the Scripting Guide (Python automation)")
         scripting_guide_action.triggered.connect(self._open_scripting_guide)
         help_menu.addAction(scripting_guide_action)
         
+        script_ide_guide_action = QAction("Script &IDE Guide...", self)
+        script_ide_guide_action.setStatusTip("Open the Script IDE Advanced Guide")
+        script_ide_guide_action.triggered.connect(self._open_script_ide_guide)
+        help_menu.addAction(script_ide_guide_action)
+        
+        help_menu.addSeparator()
+        
+        # PLC IDE Documentation
+        plc_quickstart_action = QAction("&PLC IDE Quick Start...", self)
+        plc_quickstart_action.setStatusTip("Open PLC IDE Quick Start Guide (IEC 61131-3)")
+        plc_quickstart_action.setShortcut("Ctrl+F1")
+        plc_quickstart_action.triggered.connect(self._open_plc_quickstart)
+        help_menu.addAction(plc_quickstart_action)
+        
+        plc_architecture_action = QAction("PLC IDE &Architecture...", self)
+        plc_architecture_action.setStatusTip("Open PLC IDE Architecture Documentation")
+        plc_architecture_action.triggered.connect(self._open_plc_architecture)
+        help_menu.addAction(plc_architecture_action)
+        
+        plc_phase2_action = QAction("PLC IDE Phase &2 Features...", self)
+        plc_phase2_action.setStatusTip("Open PLC IDE Phase 2 Implementation Summary")
+        plc_phase2_action.triggered.connect(self._open_plc_phase2)
+        help_menu.addAction(plc_phase2_action)
+        
+        plc_reference_action = QAction("PLC IDE Quick &Reference Card...", self)
+        plc_reference_action.setStatusTip("Open PLC IDE Quick Reference Card (shortcuts & syntax)")
+        plc_reference_action.setShortcut("F2")
+        plc_reference_action.triggered.connect(self._open_plc_reference)
+        help_menu.addAction(plc_reference_action)
+        
+        help_menu.addSeparator()
+        
+        # Protocol Guides
+        modbus_guide_action = QAction("&Modbus Usage Guide...", self)
+        modbus_guide_action.setStatusTip("Open Modbus Protocol Usage Guide")
+        modbus_guide_action.triggered.connect(self._open_modbus_guide)
+        help_menu.addAction(modbus_guide_action)
+        
+        modbus_slave_guide_action = QAction("Modbus S&lave Guide...", self)
+        modbus_slave_guide_action.setStatusTip("Open Modbus Slave Server Guide")
+        modbus_slave_guide_action.triggered.connect(self._open_modbus_slave_guide)
+        help_menu.addAction(modbus_slave_guide_action)
+        
+    def _open_help_index(self):
+        """Open the Help Index - comprehensive documentation master index."""
+        self._open_doc_file("docs/HELP_INDEX.md", "Help Index")
+
     def _open_scripting_guide(self):
         """Open the local scripting user guide (docs/script_user_guide.md) in the user's default viewer."""
         try:
@@ -295,8 +404,69 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, 'Scripting Guide not found', f'Cannot find: {doc_path}')
                 return
             QDesktopServices.openUrl(QUrl.fromLocalFile(doc_path))
-        except Exception as exc:
-            QMessageBox.critical(self, 'Error opening Scripting Guide', str(exc))
+            if self.event_logger:
+                self.event_logger.info("Help", "Opened Scripting Guide")
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Failed to open Scripting Guide: {e}")
+    
+    def _open_script_ide_guide(self):
+        """Open the Script IDE Guide."""
+        self._open_doc_file('docs/SCRIPT_IDE_GUIDE.md', 'Script IDE Guide')
+    
+    def _open_plc_quickstart(self):
+        """Open the PLC IDE Quick Start Guide."""
+        self._open_doc_file('docs/PLC_IDE_QUICKSTART.md', 'PLC IDE Quick Start')
+    
+    def _open_plc_architecture(self):
+        """Open the PLC IDE Architecture documentation."""
+        self._open_doc_file('docs/PLC_IDE_ARCHITECTURE.md', 'PLC IDE Architecture')
+    
+    def _open_plc_phase2(self):
+        """Open the PLC IDE Phase 2 Features summary."""
+        self._open_doc_file('docs/PLC_IDE_PHASE2_SUMMARY.md', 'PLC IDE Phase 2 Features')
+    
+    def _open_plc_reference(self):
+        """Open the PLC IDE Quick Reference Card."""
+        self._open_doc_file('docs/PLC_IDE_QUICK_REFERENCE.md', 'PLC IDE Quick Reference')
+    
+    def _open_modbus_guide(self):
+        """Open the Modbus Usage Guide."""
+        self._open_doc_file('docs/modbus_usage_guide.md', 'Modbus Usage Guide')
+    
+    def _open_modbus_slave_guide(self):
+        """Open the Modbus Slave Guide."""
+        self._open_doc_file('docs/modbus_slave_guide.md', 'Modbus Slave Guide')
+    
+    def _open_doc_file(self, relative_path: str, doc_name: str):
+        """Generic helper to open a documentation file."""
+        try:
+            base = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+            doc_path = os.path.join(base, relative_path)
+            if not os.path.exists(doc_path):
+                QMessageBox.information(self, f'{doc_name} not found', 
+                                       f'Cannot find: {doc_path}\n\nThe documentation may not have been installed.')
+                return
+            
+            url = QUrl.fromLocalFile(doc_path)
+            opened = QDesktopServices.openUrl(url)
+            
+            # Fallback to subprocess if desktop service fails
+            if not opened:
+                try:
+                    import subprocess
+                    opener = 'xdg-open' if subprocess.run(['which', 'xdg-open'], 
+                                                         capture_output=True).returncode == 0 else 'open'
+                    subprocess.Popen([opener, doc_path])
+                    opened = True
+                except Exception:
+                    opened = False
+            
+            if opened and self.event_logger:
+                self.event_logger.info("Help", f"Opened {doc_name}")
+            elif not opened:
+                QMessageBox.warning(self, "Error", f"Failed to open {doc_name}")
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Failed to open {doc_name}: {e}")
 
     def _on_device_renamed(self, old_name: str, new_name: str):
         """Handler for device rename events to update in-memory caches."""
@@ -336,8 +506,114 @@ class MainWindow(QMainWindow):
     def _create_toolbar(self):
         self.toolbar = QToolBar("Main Toolbar")
         self.toolbar.setObjectName("MainToolbar")
+        # Keep toolbar below the menu/title bar and visually compact
+        self.toolbar.setMovable(False)
+        self.toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self.addToolBar(self.toolbar)
+
+        # Populate toolbar with primary actions (icons from theme where possible)
+        from PySide6.QtGui import QIcon
+        # Actions whose icon is drawn by us (no system theme icon available);
+        # recoloured on theme change by _refresh_toolbar_glyphs().
+        self._toolbar_glyph_actions = []
+
+        def _icon(name, fallback_text=None, glyph=None):
+            ic = QIcon.fromTheme(name)
+            if ic.isNull() and glyph:
+                return None  # resolved below once the action exists
+            return ic
+
+        new_action = QAction(_icon('document-new', 'New'), 'New', self)
+        new_action.setStatusTip('Create new project')
+        new_action.triggered.connect(self._on_new_project)
+        self.toolbar.addAction(new_action)
+
+        open_action = QAction(_icon('document-open', 'Open'), 'Open', self)
+        open_action.setStatusTip('Open project')
+        open_action.triggered.connect(self._on_open_project)
+        self.toolbar.addAction(open_action)
+
+        save_action = QAction(_icon('document-save', 'Save'), 'Save', self)
+        save_action.setStatusTip('Save project')
+        save_action.triggered.connect(self._on_save_project)
+        self.toolbar.addAction(save_action)
+
+        self.toolbar.addSeparator()
+
+        connect_action = QAction(_icon('list-add', 'Add'), 'Add Device', self)
+        connect_action.setStatusTip('Add a device definition (Offline/Client/Server)')
+        connect_action.triggered.connect(lambda: self._show_connection_dialog())
+        self.toolbar.addAction(connect_action)
+
+        run_action = QAction(_icon('media-playback-start', 'Run'), 'Run', self)
+        run_action.setStatusTip('Start runtime / simulation')
+        run_action.triggered.connect(lambda: getattr(self, '_start_runtime', lambda: None)())
+        self.toolbar.addAction(run_action)
+
+        stop_action = QAction(_icon('media-playback-stop', 'Stop'), 'Stop', self)
+        stop_action.setStatusTip('Stop runtime / simulation')
+        stop_action.triggered.connect(lambda: getattr(self, '_stop_runtime', lambda: None)())
+        self.toolbar.addAction(stop_action)
+
+        self.toolbar.addSeparator()
+
+        reset_action = QAction('Reset Layout', self)
+        self._set_toolbar_icon(reset_action, 'view-refresh', 'layout-reset')
+        reset_action.setStatusTip('Reset layout to default')
+        reset_action.triggered.connect(self._on_reset_layout)
+        self.toolbar.addAction(reset_action)
+
+        settings_action = QAction('Settings', self)
+        self._set_toolbar_icon(settings_action, 'preferences-system', 'gear')
+        settings_action.setStatusTip('Open settings')
+        settings_action.triggered.connect(self._show_settings_dialog)
+        self.toolbar.addAction(settings_action)
+
+        # Small theme toggle on the far right
+        self.toolbar.addSeparator()
+        toggle_theme_action = QAction('Toggle Theme', self)
+        self._set_toolbar_icon(toggle_theme_action, 'color-management', 'contrast')
+        toggle_theme_action.setStatusTip('Toggle Epic Dark/Bright theme')
+        toggle_theme_action.triggered.connect(self._toggle_theme)
+        self.toolbar.addAction(toggle_theme_action)
+
+        # Ensure toolbar is visible and set reasonable icon size (may be overridden by settings)
+        try:
+            from PySide6.QtCore import QSize
+            icon_size = 20
+            self.toolbar.setIconSize(QSize(icon_size, icon_size))
+            self.toolbar.show()
+        except Exception:
+            pass
+
+        # Log toolbar population for diagnostics
+        try:
+            import logging as _logging
+            _logging.getLogger(__name__).info('Main toolbar populated with %d actions', len(self.toolbar.actions()))
+        except Exception:
+            pass
         
+    def _set_toolbar_icon(self, action, theme_name, glyph):
+        """Use the system theme icon when available, else a theme-coloured glyph."""
+        from PySide6.QtGui import QIcon
+        icon = QIcon.fromTheme(theme_name)
+        if icon.isNull():
+            from src.ui.theme_icons import glyph_icon
+            from src.ui.theme_presets import ColorRole
+            icon = glyph_icon(glyph, self.theme_manager.get_color(ColorRole.TEXT_PRIMARY))
+            self._toolbar_glyph_actions.append((action, glyph))
+        action.setIcon(icon)
+
+    def _refresh_toolbar_glyphs(self):
+        try:
+            from src.ui.theme_icons import glyph_icon
+            from src.ui.theme_presets import ColorRole
+            color = self.theme_manager.get_color(ColorRole.TEXT_PRIMARY)
+            for action, glyph in getattr(self, '_toolbar_glyph_actions', []):
+                action.setIcon(glyph_icon(glyph, color))
+        except Exception:
+            pass
+
     def _create_statusbar(self):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
@@ -376,9 +652,14 @@ class MainWindow(QMainWindow):
         self.dock_left = QDockWidget("Device Explorer", self)
         self.dock_left.setObjectName("DockDeviceExplorer")
         self.dock_left.setAllowedAreas(Qt.AllDockWidgetAreas)
-        self.dock_left.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable | QDockWidget.DockWidgetClosable)
+        self.dock_left.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
+        
+        # Set size constraints for dock widget
+        self.dock_left.setMinimumWidth(200)
+        self.dock_left.setMaximumWidth(600)
         
         self.device_tree = DeviceTreeWidget(self.device_manager, self.watch_list_manager)
+        # self.device_tree = QLabel("Device Tree Disabled")
         self.device_tree.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.dock_left.setWidget(self.device_tree)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.dock_left)
@@ -395,7 +676,7 @@ class MainWindow(QMainWindow):
         self.dock_right = QDockWidget("Data Visualization", self)
         self.dock_right.setObjectName("DockDataVisualization")
         self.dock_right.setAllowedAreas(Qt.AllDockWidgetAreas)
-        self.dock_right.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable | QDockWidget.DockWidgetClosable)
+        self.dock_right.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
         
         self.signals_view = SignalsViewWidget(self.device_manager, self.watch_list_manager)
         self.signals_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -410,7 +691,7 @@ class MainWindow(QMainWindow):
         self.dock_bottom = QDockWidget("Watch List", self)
         self.dock_bottom.setObjectName("DockWatchList")
         self.dock_bottom.setAllowedAreas(Qt.AllDockWidgetAreas)
-        self.dock_bottom.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable | QDockWidget.DockWidgetClosable)
+        self.dock_bottom.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
         
         self.watch_list_widget = WatchListWidget(self.watch_list_manager, self.device_manager)
         self.watch_list_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -421,44 +702,56 @@ class MainWindow(QMainWindow):
         self.dock_events = QDockWidget("Event Log", self)
         self.dock_events.setObjectName("DockEventLog")
         self.dock_events.setAllowedAreas(Qt.AllDockWidgetAreas)
-        self.dock_events.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable | QDockWidget.DockWidgetClosable)
+        self.dock_events.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
         
-        self.event_log_widget = EventLogWidget()
+        self.event_log_widget = EventLogWidget(device_manager=self.device_manager)
         if self.event_logger:
             self.event_log_widget.set_event_logger(self.event_logger)
         self.event_log_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.dock_events.setWidget(self.event_log_widget)
-        self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_events)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.dock_events)
         self.device_tree.show_event_log_requested.connect(self.dock_events.raise_)
         
         # Modbus Slave Server panel (hidden by default)
         self.dock_modbus_slave = QDockWidget("Modbus Slave Server", self)
         self.dock_modbus_slave.setObjectName("DockModbusSlaveServer")
         self.dock_modbus_slave.setAllowedAreas(Qt.AllDockWidgetAreas)
-        self.dock_modbus_slave.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable | QDockWidget.DockWidgetClosable)
+        self.dock_modbus_slave.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
         
         self.modbus_slave_widget = ModbusSlaveWidget(
             event_logger=self.event_logger
         )
+        # self.modbus_slave_widget = QWidget()
         self.modbus_slave_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.dock_modbus_slave.setWidget(self.modbus_slave_widget)
         self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_modbus_slave)
         
-        # Layout arrangement - Put all panels at bottom, tabbed together
-        # Use a different ordering to ensure proper tabbing
+        # Layout arrangement - Device Explorer on left, bottom panels tabbed
+        # Remove and re-add for clean layout
         self.removeDockWidget(self.dock_bottom)
         self.removeDockWidget(self.dock_events)
         self.removeDockWidget(self.dock_modbus_slave)
         
-        # Add first one to bottom
+        # Re-add to bottom area
         self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_right)
-        # Tab the rest to it
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_bottom)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.dock_events)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_modbus_slave)
+        
+        # Tab them together
         self.tabifyDockWidget(self.dock_right, self.dock_bottom)
-        self.tabifyDockWidget(self.dock_right, self.dock_events)
+        # Keep Event Log on the right (not tabbed with bottom panels)
         self.tabifyDockWidget(self.dock_right, self.dock_modbus_slave)
         
-        self.dock_right.raise_()  # Show Data Visualization tab by default
+        # Show Data Visualization by default, hide Modbus Slave
+        self.dock_right.raise_()
         self.dock_modbus_slave.setVisible(False)
+        
+        # Connect visibility signals to restore proper placement
+        self.dock_left.visibilityChanged.connect(self._on_dock_visibility_changed)
+        self.dock_right.visibilityChanged.connect(self._on_dock_visibility_changed)
+        self.dock_bottom.visibilityChanged.connect(self._on_dock_visibility_changed)
+        self.dock_events.visibilityChanged.connect(self._on_dock_visibility_changed)
         
         # Apply initial layout with proper sizing
         # Attempt to load user-saved default layout first
@@ -500,16 +793,89 @@ class MainWindow(QMainWindow):
         window_height = self.height()
         
         # Calculate proportional sizes (percentages of window size)
-        left_panel_width = int(window_width * 0.25)    # 25% for device explorer
-        bottom_panel_height = int(window_height * 0.40) # 40% for bottom panels (Data Viz, Watch List, Event Log)
+        left_panel_width = int(window_width * 0.20)    # 20% for device explorer
+        bottom_panel_height = int(window_height * 0.35) # 35% for bottom panels
         
-        # Apply minimum constraints only
-        left_panel_width = max(250, left_panel_width)   # Minimum 250px
-        bottom_panel_height = max(200, bottom_panel_height) # Minimum 200px
+        # Apply minimum constraints
+        left_panel_width = max(280, min(left_panel_width, 400))   # 280-400px
+        bottom_panel_height = max(250, min(bottom_panel_height, 500)) # 250-500px
+        right_panel_width = max(260, min(int(window_width * 0.22), 420))
         
         # Set dock sizes
         self.resizeDocks([self.dock_left], [left_panel_width], Qt.Horizontal)
         self.resizeDocks([self.dock_right], [bottom_panel_height], Qt.Vertical)
+        if hasattr(self, 'dock_events'):
+            self.resizeDocks([self.dock_events], [right_panel_width], Qt.Horizontal)
+    
+    def _on_dock_visibility_changed(self, visible):
+        """Handle dock widget visibility changes to restore proper placement."""
+        if not visible:
+            return
+        
+        dock = self.sender()
+        if not dock:
+            return
+        
+        # Store current sizes before repositioning
+        window_width = self.width()
+        window_height = self.height()
+        
+        # When a dock becomes visible, ensure it's in the correct area
+        if dock == self.dock_left:
+            # Ensure Device Explorer is on the left
+            current_area = self.dockWidgetArea(dock)
+            if current_area != Qt.LeftDockWidgetArea:
+                self.removeDockWidget(dock)
+                self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+            
+            # Restore size after short delay to ensure layout is ready
+            left_width = max(280, min(int(window_width * 0.20), 400))
+            QTimer.singleShot(50, lambda: self.resizeDocks(
+                [self.dock_left], 
+                [left_width], 
+                Qt.Horizontal
+            ))
+        
+        elif dock in (self.dock_right, self.dock_bottom):
+            # Ensure bottom panels are in bottom area and tabbed
+            current_area = self.dockWidgetArea(dock)
+            if current_area != Qt.BottomDockWidgetArea:
+                self.removeDockWidget(dock)
+                self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+                
+                # Re-establish tabbing
+                if self.dock_right.isVisible() and dock != self.dock_right:
+                    self.tabifyDockWidget(self.dock_right, dock)
+                elif dock == self.dock_right:
+                    if self.dock_bottom.isVisible():
+                        self.tabifyDockWidget(self.dock_right, self.dock_bottom)
+                    if self.dock_events.isVisible():
+                        self.tabifyDockWidget(self.dock_right, self.dock_events)
+                
+                # Raise the newly shown panel
+                dock.raise_()
+            
+            # Restore size after short delay
+            bottom_height = max(250, min(int(window_height * 0.35), 500))
+            QTimer.singleShot(50, lambda: self.resizeDocks(
+                [self.dock_right], 
+                [bottom_height], 
+                Qt.Vertical
+            ))
+
+        elif dock == self.dock_events:
+            # Ensure Event Log is on the right
+            current_area = self.dockWidgetArea(dock)
+            if current_area != Qt.RightDockWidgetArea:
+                self.removeDockWidget(dock)
+                self.addDockWidget(Qt.RightDockWidgetArea, dock)
+                dock.raise_()
+            right_width = max(260, min(int(window_width * 0.22), 420))
+            QTimer.singleShot(50, lambda: self.resizeDocks(
+                [self.dock_events],
+                [right_width],
+                Qt.Horizontal
+            ))
 
     def resizeEvent(self, event):
         # Keep floating title bar stretched across the top
@@ -541,29 +907,239 @@ class MainWindow(QMainWindow):
         return False
 
     def _on_reset_layout(self):
-        """Restores the basic docking layout with flexible sizing."""
-        self.dock_left.setVisible(True)
-        self.dock_right.setVisible(True)
-        self.dock_bottom.setVisible(True)
-        self.dock_events.setVisible(True)
-        
-        self.addDockWidget(Qt.LeftDockWidgetArea, self.dock_left)
-        self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_right)
-        self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_bottom)
-        self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_events)
-        
-        self.tabifyDockWidget(self.dock_right, self.dock_bottom)
-        self.tabifyDockWidget(self.dock_bottom, self.dock_events)
-        self.dock_right.raise_()
-        
-        # Reapply flexible initial sizing
-        QTimer.singleShot(100, self._apply_initial_layout)
+        """Restore a reliable, centered default layout and clear saved state.
+
+        This forces a known-good geometry, undocks any floating panels, re-docks
+        widgets into their canonical areas and reapplies conservative sizes so
+        the UI is predictable across screen sizes.
+        """
+        from PySide6.QtGui import QGuiApplication
+
+        # Clear saved layout so restoreState won't reapply a broken layout
+        settings = QSettings("ScadaScout", "Layout")
+        settings.remove("geometry")
+        settings.remove("windowState")
+
+        # Ensure main window is in normal state and visible
+        try:
+            self.showNormal()
+            self.raise_()
+        except Exception:
+            pass
+
+        # Determine a sensible default size (centered, responsive to screen)
+        screen = QGuiApplication.primaryScreen()
+        if screen:
+            sg = screen.availableGeometry()
+            default_w = max(1000, min(1400, int(sg.width() * 0.78)))
+            default_h = max(700, min(900, int(sg.height() * 0.72)))
+            default_x = sg.x() + (sg.width() - default_w) // 2
+            default_y = sg.y() + (sg.height() - default_h) // 2
+            self.setGeometry(default_x, default_y, default_w, default_h)
+        else:
+            # fallback
+            self.resize(1200, 800)
+
+        # Make sure title/menu bar remains visible
+        try:
+            if hasattr(self, 'vscode_title_bar'):
+                self.vscode_title_bar.show()
+        except Exception:
+            pass
+
+        # Undock any floating docks and re-dock them in canonical areas
+        docks = [getattr(self, name) for name in ('dock_left', 'dock_right', 'dock_bottom', 'dock_events') if hasattr(self, name)]
+        if hasattr(self, 'dock_modbus_slave'):
+            docks.append(self.dock_modbus_slave)
+
+        for d in docks:
+            try:
+                if d.isFloating():
+                    d.setFloating(False)
+                # Ensure docks are visible (but optional ones can stay hidden)
+                d.setVisible(True)
+                d.show()
+            except Exception:
+                pass
+
+        # Remove and re-add to ensure correct areas (prevents weird tabbing/overlap)
+        for d in docks:
+            try:
+                self.removeDockWidget(d)
+            except Exception:
+                pass
+
+        # Re-add in canonical arrangement
+        if hasattr(self, 'dock_left'):
+            self.addDockWidget(Qt.LeftDockWidgetArea, self.dock_left)
+        if hasattr(self, 'dock_right'):
+            self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_right)
+        if hasattr(self, 'dock_bottom'):
+            self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_bottom)
+        if hasattr(self, 'dock_events'):
+            self.addDockWidget(Qt.RightDockWidgetArea, self.dock_events)
+        if hasattr(self, 'dock_modbus_slave'):
+            # keep Modbus slave hidden by default
+            self.addDockWidget(Qt.BottomDockWidgetArea, self.dock_modbus_slave)
+            self.dock_modbus_slave.setVisible(False)
+
+        # Tab bottom panels together and raise primary panel
+        try:
+            if hasattr(self, 'dock_right') and hasattr(self, 'dock_bottom'):
+                self.tabifyDockWidget(self.dock_right, self.dock_bottom)
+            if hasattr(self, 'dock_modbus_slave'):
+                self.tabifyDockWidget(self.dock_right, self.dock_modbus_slave)
+            if hasattr(self, 'dock_right'):
+                self.dock_right.raise_()
+        except Exception:
+            pass
+
+        # Apply conservative size proportions after layout stabilizes
+        def _apply_sizes():
+            try:
+                w = self.width()
+                h = self.height()
+                if hasattr(self, 'dock_left'):
+                    left_w = max(220, min(420, int(w * 0.22)))
+                    self.resizeDocks([self.dock_left], [left_w], Qt.Horizontal)
+                if hasattr(self, 'dock_right'):
+                    bottom_h = max(220, min(520, int(h * 0.36)))
+                    self.resizeDocks([self.dock_right], [bottom_h], Qt.Vertical)
+                if hasattr(self, 'dock_events'):
+                    right_w = max(260, min(420, int(w * 0.22)))
+                    self.resizeDocks([self.dock_events], [right_w], Qt.Horizontal)
+            except Exception:
+                pass
+
+        QTimer.singleShot(120, _apply_sizes)
+
+        # Persist a clean default layout so future restores are sane
+        QTimer.singleShot(300, lambda: settings.setValue('windowState', self.saveState()))
+        QTimer.singleShot(300, lambda: settings.setValue('geometry', self.saveGeometry()))
+
+        # Make menu/titlebar top-most in stacking order and ensure visible
+        try:
+            mw = self.menuWidget()
+            if mw:
+                mw.show()
+                mw.raise_()
+        except Exception:
+            pass
+
+        # Ensure core panels are visible after reset
+        try:
+            if hasattr(self, 'dock_left'):
+                self.dock_left.show()
+                self.dock_left.raise_()
+            if hasattr(self, 'dock_events'):
+                self.dock_events.show()
+            if hasattr(self, 'dock_right'):
+                self.dock_right.show()
+            if hasattr(self, 'dock_bottom'):
+                self.dock_bottom.show()
+        except Exception:
+            pass
+
+        # Hide central placeholder once panels are restored
+        try:
+            if hasattr(self, '_central_placeholder'):
+                self._central_placeholder.hide()
+        except Exception:
+            pass
+
+        # Defensive: hide any stray top-level, small, unparented widgets that
+        # accidentally appear inside the main window (common source of the
+        # 'floating icon in center' bug). Exclude known menus/titlebar.
+        try:
+            from PySide6.QtWidgets import QApplication, QMenu
+            _hidden = []
+            for tw in QApplication.topLevelWidgets():
+                # skip the main window, menus, and our title bar
+                if tw is self or isinstance(tw, QMenu) or getattr(tw, 'objectName', lambda: '')().startswith('VSCodeTitleBar'):
+                    continue
+                geom = tw.geometry()
+                if 24 <= geom.width() <= 220 and 24 <= geom.height() <= 220:
+                    # only hide widgets that lie (mostly) inside the main window
+                    if self.geometry().intersects(geom):
+                        try:
+                            tw.hide()
+                            _hidden.append(f"{tw.__class__.__name__}:{geom.getRect()}")
+                        except Exception:
+                            pass
+            if _hidden:
+                import logging as _logging
+                _logging.getLogger(__name__).info('Layout reset hid stray widgets: %s', ','.join(_hidden))
+        except Exception:
+            pass
+
+        # If device tree exists, restore a sensible selection (first device)
+        device_selected = False
+        try:
+            if hasattr(self, 'device_tree') and getattr(self.device_tree, 'model', None) is not None:
+                root = self.device_tree.model.invisibleRootItem()
+                # find first non-folder child (device) if present
+                first_index = None
+                for r in range(root.rowCount()):
+                    item = root.child(r, 0)
+                    if item and item.text():
+                        first_index = item.index()
+                        break
+                if first_index is not None:
+                    sel = self.device_tree.tree_view.selectionModel()
+                    from PySide6.QtCore import QItemSelectionModel
+                    sel.setCurrentIndex(first_index, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+                    device_selected = True
+        except Exception:
+            device_selected = False
+
+        # Emit a log summary so the user can quickly verify the reset behavior
+        try:
+            import logging as _logging
+            _log = _logging.getLogger(__name__)
+            _log.info('Layout reset summary: dock_left.floating=%s, dock_left.area=%s, menu_visible=%s, device_selected=%s',
+                      getattr(self, 'dock_left').isFloating() if hasattr(self, 'dock_left') else None,
+                      self.dockWidgetArea(self.dock_left) if hasattr(self, 'dock_left') else None,
+                      bool(self.menuWidget()),
+                      device_selected)
+        except Exception:
+            pass
+
+        QApplication.instance().processEvents()
+        self.status_bar.showMessage("Layout reset to default (centered).", 3000)
 
     def _show_settings_dialog(self):
         """Opens the Settings Dialog for appearance customization."""
         dialog = SettingsDialog(self)
         dialog.settings_changed.connect(self._apply_settings)
         dialog.exec()
+    
+    def _show_ai_assistant(self):
+        """Opens the AI Assistant dialog for protocol analysis."""
+        try:
+            # Get watch list manager if available
+            watch_list_mgr = getattr(self, 'watch_list_manager', None)
+            
+            # Get protocol gateway if available
+            protocol_gateway = getattr(self.device_manager, 'protocol_gateway', None)
+            
+            dialog = AIAssistantDialog(
+                device_manager=self.device_manager,
+                watch_list_manager=watch_list_mgr,
+                protocol_gateway=protocol_gateway,
+                event_logger=self.event_logger,
+                parent=self
+            )
+            
+            # AI provider is now configured via Settings (⚙️ Settings → AI Assistant tab)
+            # Users can configure OpenAI, Claude, Azure, Ollama, or custom providers
+            
+            dialog.exec()
+        except Exception as e:
+            QMessageBox.critical(
+                self, 
+                "Error", 
+                f"Failed to open AI Assistant:\n{e}"
+            )
 
     def _open_python_script_dialog(self):
         from src.ui.dialogs.python_script_dialog import PythonScriptDialog
@@ -580,6 +1156,90 @@ class MainWindow(QMainWindow):
             dlg = PythonScriptDialog(self.device_manager, self)
             dlg.setAttribute(Qt.WA_DeleteOnClose, True)
             dlg.show()
+    
+    def _open_script_ide(self):
+        """Open the Script IDE with full debugger support."""
+        from src.ui.dialogs.script_ide import ScriptIDEWindow
+        from shiboken6 import isValid
+        
+        # Check if window exists and is still valid (not deleted by Qt)
+        try:
+            existing = getattr(self, '_script_ide_window', None)
+            if existing is not None and isValid(existing):
+                # Window exists and is valid - just show it
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+        except (RuntimeError, AttributeError):
+            # Object was deleted or reference is stale
+            pass
+        
+        # Create new window
+        try:
+            self._script_ide_window = ScriptIDEWindow(
+                self.device_manager, 
+                self.event_logger, 
+                self
+            )
+            # Don't use WA_DeleteOnClose - keep the window around
+            self._script_ide_window.show()
+            self._script_ide_window.raise_()
+            self._script_ide_window.activateWindow()
+        except Exception as e:
+            QMessageBox.critical(
+                self, 
+                "Error", 
+                f"Failed to open Script IDE:\n{e}"
+            )
+    
+    def _open_plc_ide_dialog(self):
+        """Prompt user to select a device for PLC IDE."""
+        from PySide6.QtWidgets import QInputDialog
+        
+        devices = self.device_manager.get_all_devices()
+        if not devices:
+            QMessageBox.warning(self, "No Devices", "Add a device first to open PLC IDE.")
+            return
+        
+        device_names = [d.config.name for d in devices]
+        device_name, ok = QInputDialog.getItem(
+            self,
+            "Select Device for PLC IDE",
+            "Choose a device to develop PLC programs for:",
+            device_names,
+            0,
+            False
+        )
+        
+        if ok and device_name:
+            self._open_plc_ide_for_device(device_name)
+    
+    def _open_plc_ide_for_device(self, device_name: str):
+        """Open PLC IDE for specific device."""
+        try:
+            from src.ui.dialogs.plc_ide_window import PLCIDEWindow
+            from shiboken6 import isValid
+            
+            # Check if IDE is already open for this device
+            ide_attr = f'_plc_ide_{device_name}'
+            existing = getattr(self, ide_attr, None)
+            
+            if existing is not None and isValid(existing):
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+            
+            # Create new window
+            ide_window = PLCIDEWindow(self.device_manager, device_name, self)
+            setattr(self, ide_attr, ide_window)
+            ide_window.show()
+            ide_window.raise_()
+            ide_window.activateWindow()
+        except Exception as e:
+            logger.exception(f"Failed to open PLC IDE for device {device_name}")
+            QMessageBox.critical(self, "Error", f"Failed to open PLC IDE:\n{e}")
 
     def _run_script_once_from_file(self):
         script_path, _ = QFileDialog.getOpenFileName(self, "Run Python Script (Once)", "", "Python Files (*.py)")
@@ -618,67 +1278,8 @@ class MainWindow(QMainWindow):
         theme = settings.value("theme", "IED Scout-like")
         
         # Only apply custom colors when the theme is Custom or the checkbox is enabled,
-        # otherwise keep the original theme color scheme intact.
-        custom_colors = settings.value("use_custom_colors", False, type=bool)
-        theme_is_custom = (settings.value("theme", "") == "Custom")
-
-        if custom_colors or theme_is_custom:
-            # Generate custom stylesheet based on saved colors (fall back to sensible defaults)
-            primary_color = settings.value("primary_color", "#3498db")
-            accent_color = settings.value("accent_color", "#2980b9")
-            success_color = settings.value("success_color", "#27ae60")
-            warning_color = settings.value("warning_color", "#f39c12")
-            error_color = settings.value("error_color", "#e74c3c")
-            # Prefer widget background for overall background, then main background
-            bg_main = settings.value("bg_main", "#f5f6f7")
-            bg_widget = settings.value("bg_widget", "#ffffff")
-            bg_alternate = settings.value("bg_alternate", "#f8f9fa")
-            bg_color = bg_widget
-            text_color = settings.value("text_color", "#2c3e50")
-            menu_bar_color = settings.value("menu_bar_color", "#2c3e50")
-            dock_title_color = settings.value("dock_title_color", "#3498db")
-            header_color = settings.value("header_color", "#34495e")
-            status_bar_color = settings.value("status_bar_color", "#34495e")
-            toolbar_color = settings.value("toolbar_color", "#34495e")
-            selection_color = settings.value("selection_color", "#3498db")
-            selection_text_color = settings.value("selection_text_color", "#ffffff")
-
-            # Regenerate stylesheet with custom colors
-            custom_style = styles.generate_custom_stylesheet(
-                primary_color, accent_color, success_color, warning_color,
-                error_color, bg_color, text_color
-            )
-            # Apply additional element-specific overrides for backgrounds and labels
-            custom_overrides = f"""
-QMainWindow {{ background-color: {bg_main}; }}
-QWidget {{ color: {text_color}; }}
-QLabel {{ color: {text_color}; }}
-QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ background-color: {bg_widget}; color: {text_color}; }}
-QTreeView, QTableView, QListView {{ background-color: {bg_widget}; alternate-background-color: {bg_alternate}; color: {text_color}; }}
-QGroupBox {{ color: {text_color}; }}
-QTabWidget::pane {{ background-color: {bg_widget}; }}
-QTabBar::tab:selected {{ color: {text_color}; }}
-QMenuBar {{ background-color: {menu_bar_color}; }}
-QDockWidget::title {{ background-color: {dock_title_color}; }}
-QHeaderView::section {{ background-color: {header_color}; color: {text_color}; }}
-QStatusBar {{ background-color: {status_bar_color}; color: {text_color}; }}
-QToolBar {{ background-color: {toolbar_color}; }}
-QTreeView, QTableView, QListView {{ selection-background-color: {selection_color}; selection-color: {selection_text_color}; }}
-QLineEdit, QTextEdit, QPlainTextEdit {{ selection-background-color: {selection_color}; selection-color: {selection_text_color}; }}
-"""
-            base_style = custom_style + "\n" + custom_overrides
-        else:
-            # Use predefined theme
-            if theme == "Dark":
-                base_style = styles.DARK_THEME
-            elif theme == "IED Scout-like":
-                base_style = styles.IED_SCOUT_STYLE
-            elif theme == "Windows 11":
-                base_style = styles.WINDOWS_11_STYLE
-            elif theme == "iOS Style":
-                base_style = styles.IOS_STYLE
-            else:
-                base_style = styles.PROFESSIONAL_STYLE
+        # Theme is now managed by ThemeManager - stylesheet is applied automatically
+        # No need to manually apply base_style here as theme_manager handles it
         
         # Apply font settings
         font_family = settings.value("font_family", "Segoe UI")
@@ -687,64 +1288,11 @@ QLineEdit, QTextEdit, QPlainTextEdit {{ selection-background-color: {selection_c
         app_font = QFont(font_family, font_size)
         QApplication.instance().setFont(app_font)
 
-        # Layout sizes
-        widget_padding = settings.value("widget_padding", 8, type=int)
-        button_padding = settings.value("button_padding", 8, type=int)
-        border_radius = settings.value("border_radius", 4, type=int)
-        button_height = settings.value("button_height", 32, type=int)
-        input_height = settings.value("input_height", 32, type=int)
-        icon_size = settings.value("icon_size", 24, type=int)
-
-        # Windows DPI scaling: scale pixel-based sizes so controls aren't tiny
-        try:
-            if platform.system() == "Windows":
-                screen = QApplication.primaryScreen()
-                if screen:
-                    scale = screen.logicalDotsPerInch() / 96.0
-                    widget_padding = max(2, int(widget_padding * scale))
-                    button_padding = max(2, int(button_padding * scale))
-                    border_radius = max(2, int(border_radius * scale))
-                    button_height = max(20, int(button_height * scale))
-                    input_height = max(20, int(input_height * scale))
-                    icon_size = max(16, int(icon_size * scale))
-        except Exception:
-            pass
-
-        # Build overrides for sizes and fonts so QSS doesn't lock to defaults
-        overrides = f"""
-QWidget {{ font-size: {font_size}pt; }}
-QPushButton {{ padding: {button_padding}px; min-height: {button_height}px; border-radius: {border_radius}px; }}
-QToolButton {{ padding: {button_padding}px; border-radius: {border_radius}px; }}
-QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ padding: {widget_padding}px; min-height: {input_height}px; border-radius: {border_radius}px; }}
-QMenuBar::item {{ padding: {widget_padding}px {button_padding + 6}px; font-size: {font_size + 1}pt; }}
-QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-size: {font_size + 1}pt; }}
-"""
-        # Style variants (Modern / Classic / Flat) only add shape/layout tweaks, not color
-        style_variant = settings.value("style", "Modern")
-        style_extra = ""
-        if style_variant == "Modern":
-            style_extra = f"""
-    QPushButton {{ border-radius: {max(4, border_radius)}px; padding: {button_padding + 2}px; }}
-    QToolButton {{ border-radius: {max(4, border_radius)}px; }}
-    QWidget {{ border-radius: {max(4, border_radius)}px; }}
-    """
-        elif style_variant == "Classic":
-            style_extra = f"""
-    QPushButton {{ border-radius: {max(2, border_radius // 2)}px; padding: {max(4, button_padding - 2)}px; }}
-    QToolButton {{ border-radius: {max(2, border_radius // 2)}px; }}
-    QWidget {{ border-radius: {max(2, border_radius // 2)}px; }}
-    QWidget {{ font-size: {max(8, font_size - 1)}pt; }}
-    """
-        elif style_variant == "Flat":
-            style_extra = f"""
-    QPushButton {{ border-radius: {max(6, border_radius + 2)}px; padding: {button_padding + 4}px; border: none; }}
-    QToolButton {{ border-radius: {max(6, border_radius + 2)}px; }}
-    QWidget {{ border-radius: {max(6, border_radius + 2)}px; }}
-    """
-        # Only append style_extra if not already present in base_style
-        overrides += "\n" + style_extra
-
-        QApplication.instance().setStyleSheet(base_style + "\n" + overrides)
+        # Sizes (button/input height, padding, radius, style variant) are read by
+        # the ThemeManager itself, so they survive theme switches. Qt 6 already
+        # scales pixel sizes for high-DPI screens; do not scale them again here.
+        icon_size = max(16, min(32, settings.value("icon_size", 20, type=int)))
+        self.theme_manager.refresh()
 
         # Apply icon size to toolbar if present
         try:
@@ -818,15 +1366,13 @@ QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-siz
         self.repaint()
 
     def _show_connection_dialog(self):
-        """Opens the Connection Dialog."""
-        dialog = ConnectionDialog(self)
-        if dialog.exec():
-            config = dialog.get_config()
-            try:
-                self.device_manager.add_device(config)
-                self._connect_with_progress(config.name)
-            except ValueError as e:
-                QMessageBox.critical(self, "Error", f"Error adding device: {e}")
+        """Opens the unified Add Device dialog."""
+        from src.ui.widgets.add_device_workflow import add_device_via_dialog
+
+        add_device_via_dialog(
+            self,
+            self.device_manager,
+        )
     
     def _connect_with_progress(self, device_name: str):
         """Connect to device with progress dialog."""
@@ -842,8 +1388,7 @@ QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-siz
         
     def _update_event_log_devices(self):
         """Updates the device filtering list in Event Log."""
-        devices = [d.config.name for d in self.device_manager.get_all_devices()]
-        devices.sort()
+        devices = self.device_manager.get_all_devices()
         self.event_log_widget.update_device_list(devices)
 
     def _show_scd_import_dialog(self):
@@ -1191,6 +1736,20 @@ QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-siz
                 "Simulator Started", 
                 f"Successfully started {len(configs)} IEC 61850 simulated IEDs.\nCheck the Device Explorer for status."
             )
+    
+    def _show_ied_project_dialog(self):
+        """Open IED Project Manager dialog for SCD-based device instantiation"""
+        from src.ui.dialogs.ied_project_dialog import IEDProjectDialog
+        from src.core.ied_project_orchestrator import IEDProjectOrchestrator
+        from PySide6.QtWidgets import QDialog
+        
+        # Create orchestrator if not exists
+        if not hasattr(self, '_ied_orchestrator'):
+            self._ied_orchestrator = IEDProjectOrchestrator(self.device_manager)
+        
+        dialog = IEDProjectDialog(self._ied_orchestrator, self)
+        dialog.exec()
+
 
     def _connect_project_signals(self):
         """Connect project manager signals for UI feedback."""
@@ -1294,6 +1853,66 @@ QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-siz
             if device:
                 # Passing the device object tells SignalTableModel to use device.root_node
                 self.signals_view.set_filter_node(device, device_name)
+    
+    def _set_theme(self, theme_name: str):
+        """Set application theme."""
+        from src.ui.theme_presets import ThemeType
+        
+        if theme_name == "dark":
+            self.theme_manager.set_theme(ThemeType.DARK)
+        elif theme_name == "bright":
+            self.theme_manager.set_theme(ThemeType.BRIGHT)
+        
+        if self.event_logger:
+            self.event_logger.info("Theme", f"Theme changed to {theme_name.title()}")
+    
+    def _toggle_theme(self):
+        """Toggle between dark and bright themes."""
+        self.theme_manager.toggle_theme()
+    
+    def _on_theme_changed(self, theme_name: str):
+        """Handle theme changed event."""
+        self._refresh_toolbar_glyphs()
+        # Update VSCode title bar theme
+        if hasattr(self, 'vscode_title_bar'):
+            self.vscode_title_bar.update_theme()
+        else:
+            # Fallback to menu bar update for non-VSCode mode
+            self._update_menu_bar_theme()
+        
+        # Force repaint to apply new theme immediately
+        QApplication.instance().processEvents()
+    
+    def _update_menu_bar_theme(self):
+        """Update menu bar colors based on current theme."""
+        # The application stylesheet already themes the menu bar; clear any
+        # per-widget override so both stay in sync.
+        try:
+            self.menuBar().setStyleSheet("")
+        except Exception:
+            pass
+    
+    def _update_title_bar_theme(self):
+        """Update title bar widget theme if available."""
+        if self._title_bar:
+            self._title_bar._apply_theme()
+        if hasattr(self, 'vscode_title_bar'):
+            self.vscode_title_bar.update_theme()
+    
+    def _on_minimize(self):
+        """Minimize window."""
+        self.showMinimized()
+    
+    def _on_maximize_restore(self):
+        """Toggle maximize/restore window."""
+        if self.isMaximized():
+            self.showNormal()
+            if hasattr(self, 'vscode_title_bar'):
+                self.vscode_title_bar.btn_max.setText("□")
+        else:
+            self.showMaximized()
+            if hasattr(self, 'vscode_title_bar'):
+                self.vscode_title_bar.btn_max.setText("❐")
 
     def closeEvent(self, event):
         """Handle window close event."""

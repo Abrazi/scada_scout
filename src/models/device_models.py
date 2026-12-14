@@ -9,9 +9,30 @@ class DeviceType(Enum):
     IEC61850_SERVER = "IEC 61850 Simulator (Server)"
     MODBUS_TCP = "Modbus TCP"
     MODBUS_SERVER = "Modbus Slave Server"
+    MODBUS_RTU_MASTER = "Modbus RTU Master"
+    MODBUS_RTU_SLAVE = "Modbus RTU Slave"
+    MODBUS_RTU_SIMULATOR = "Modbus RTU Simulator"
     OPC_UA_CLIENT = "OPC UA Client"
     OPC_UA_SERVER = "OPC UA Server (Simulator)"
     UNKNOWN = "Unknown"
+
+class DeviceRole(Enum):
+    """High-level device role independent of protocol."""
+    OFFLINE = "Offline"
+    CLIENT = "Client"
+    SERVER = "Server"
+
+def infer_device_role(device_type: 'DeviceType') -> 'DeviceRole':
+    """Infer role from device type for backward compatibility."""
+    if device_type in (
+        DeviceType.IEC61850_SERVER,
+        DeviceType.MODBUS_SERVER,
+        DeviceType.MODBUS_RTU_SLAVE,
+        DeviceType.MODBUS_RTU_SIMULATOR,
+        DeviceType.OPC_UA_SERVER,
+    ):
+        return DeviceRole.SERVER
+    return DeviceRole.CLIENT
 
 class SignalType(Enum):
     ANALOG = "Analog"
@@ -255,6 +276,8 @@ class DeviceConfig:
     folder: str = ""
     description: str = ""
     device_type: DeviceType = DeviceType.IEC61850_IED
+    # Architectural: role adds a protocol-agnostic device lifecycle axis.
+    device_role: DeviceRole = DeviceRole.CLIENT
     enabled: bool = True
     scd_file_path: Optional[str] = None
     use_scd_discovery: bool = True
@@ -262,12 +285,26 @@ class DeviceConfig:
     polling_enabled: bool = False
     poll_interval: float = 1.0  # seconds
     
-    # Modbus-specific parameters
+    # PLC Extension
+    plc_extension: Optional[Any] = None  # To be populated with PLCDeviceExtension
+    
+    # Modbus TCP-specific parameters
     modbus_unit_id: int = 1
     modbus_timeout: float = 3.0
     modbus_register_maps: List[ModbusRegisterMap] = field(default_factory=list)
     modbus_slave_mappings: List[ModbusSignalMapping] = field(default_factory=list)
     modbus_slave_blocks: List[SlaveRegisterBlock] = field(default_factory=list)
+    
+    # Modbus RTU-specific parameters
+    rtu_transport: str = "serial"  # "serial" or "rtu_over_tcp"
+    rtu_slave_address: int = 1
+    serial_port: str = ""  # e.g., "COM3", "/dev/ttyUSB0"
+    serial_baudrate: int = 9600
+    serial_bytesize: int = 8
+    serial_parity: str = 'N'  # N, E, O, M, S
+    serial_stopbits: float = 1.0  # 1, 1.5, 2
+    serial_timeout: float = 1.0
+    rtu_simulator_config: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -277,6 +314,7 @@ class DeviceConfig:
             'folder': self.folder,
             'description': self.description,
             'device_type': self.device_type.value,
+            'device_role': self.device_role.value,
             'enabled': self.enabled,
             'scd_file_path': self.scd_file_path,
             'use_scd_discovery': self.use_scd_discovery,
@@ -287,7 +325,18 @@ class DeviceConfig:
             'modbus_timeout': self.modbus_timeout,
             'modbus_register_maps': [rm.to_dict() for rm in self.modbus_register_maps],
             'modbus_slave_mappings': [sm.to_dict() for sm in self.modbus_slave_mappings],
-            'modbus_slave_blocks': [sb.to_dict() for sb in self.modbus_slave_blocks]
+            'modbus_slave_blocks': [sb.to_dict() for sb in self.modbus_slave_blocks],
+            'plc_extension': self.plc_extension.to_dict() if self.plc_extension and hasattr(self.plc_extension, 'to_dict') else None,
+            # RTU fields
+            'rtu_transport': self.rtu_transport,
+            'rtu_slave_address': self.rtu_slave_address,
+            'serial_port': self.serial_port,
+            'serial_baudrate': self.serial_baudrate,
+            'serial_bytesize': self.serial_bytesize,
+            'serial_parity': self.serial_parity,
+            'serial_stopbits': self.serial_stopbits,
+            'serial_timeout': self.serial_timeout,
+            'rtu_simulator_config': self.rtu_simulator_config
         }
 
     @classmethod
@@ -298,6 +347,15 @@ class DeviceConfig:
             if dt.value == data.get('device_type'):
                 device_type = dt
                 break
+
+        # Role is optional in older configs; infer when missing.
+        device_role = None
+        for role in DeviceRole:
+            if role.value == data.get('device_role'):
+                device_role = role
+                break
+        if device_role is None:
+            device_role = infer_device_role(device_type)
         
         config = cls(
             name=data['name'],
@@ -306,6 +364,7 @@ class DeviceConfig:
             folder=data.get('folder', ""),
             description=data.get('description', ""),
             device_type=device_type,
+            device_role=device_role,
             enabled=data.get('enabled', True),
             scd_file_path=data.get('scd_file_path'),
             use_scd_discovery=data.get('use_scd_discovery', True),
@@ -313,8 +372,27 @@ class DeviceConfig:
             polling_enabled=data.get('polling_enabled', False),
             poll_interval=data.get('poll_interval', 1.0),
             modbus_unit_id=data.get('modbus_unit_id', 1),
-            modbus_timeout=data.get('modbus_timeout', 3.0)
+            modbus_timeout=data.get('modbus_timeout', 3.0),
+            # RTU fields
+            rtu_transport=data.get('rtu_transport', 'serial'),
+            rtu_slave_address=data.get('rtu_slave_address', 1),
+            serial_port=data.get('serial_port', ''),
+            serial_baudrate=data.get('serial_baudrate', 9600),
+            serial_bytesize=data.get('serial_bytesize', 8),
+            serial_parity=data.get('serial_parity', 'N'),
+            serial_stopbits=data.get('serial_stopbits', 1.0),
+            serial_timeout=data.get('serial_timeout', 1.0),
+            rtu_simulator_config=data.get('rtu_simulator_config')
         )
+        
+        # Load PLC extension if present
+        plc_data = data.get('plc_extension')
+        if plc_data:
+            try:
+                from src.models.plc_models import PLCDeviceExtension
+                config.plc_extension = PLCDeviceExtension.from_dict(plc_data)
+            except ImportError:
+                config.plc_extension = None
         
         # Load nested objects
         config.modbus_register_maps = [

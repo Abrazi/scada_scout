@@ -1,11 +1,24 @@
 import sys
 import os
 
+# Windows consoles often use cp1252; a print() containing e.g. "✓" would raise
+# UnicodeEncodeError inside protocol callbacks. Replace unencodable characters instead.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="backslashreplace")
+    except Exception:
+        pass
+
+# Suppress Qt platform plugin warnings about mouse grabbing (harmless on Linux)
+os.environ.setdefault('QT_LOGGING_RULES', '*.debug=false;qt.qpa.*=false')
+
 # Ensure src is in python path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import logging
 import ctypes
+import ctypes.util
+import glob
 
 # Early environment sanity checks to avoid loading incompatible system libs (snap/core20)
 def _detect_incompatible_system_libs() -> list:
@@ -17,12 +30,66 @@ def _detect_incompatible_system_libs() -> list:
             bad.append((var, val))
     return bad
 
+
+def _iec61850_library_present() -> bool:
+    if os.name == "nt":
+        return True
+
+    project_lib_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "lib"))
+    for path in glob.glob(os.path.join(project_lib_dir, "libiec61850.so*")):
+        if os.path.isfile(path):
+            return True
+
+    if ctypes.util.find_library("iec61850") or ctypes.util.find_library("libiec61850"):
+        return True
+
+    return False
+
+
+def _warn_missing_iec61850_library() -> None:
+    if os.name == "nt":
+        return
+
+    if _iec61850_library_present():
+        return
+
+    sys.stderr.write("WARNING: libiec61850 not found on Linux. IEC 61850 features will fail to load.\n")
+    sys.stderr.write("Fix: run scripts/build_libiec61850_linux.sh or follow IEC61850_SETUP.md\n")
+
+
+def _warn_asan_preload() -> None:
+    if os.name == "nt":
+        return
+
+    ld_preload = os.environ.get("LD_PRELOAD", "")
+    asan_opts = os.environ.get("ASAN_OPTIONS", "")
+    if not ld_preload and not asan_opts:
+        return
+
+    entries = []
+    for token in ld_preload.split():
+        entries.extend(token.split(":"))
+
+    if "libasan" in ld_preload:
+        if entries and "libasan" not in entries[0]:
+            sys.stderr.write(
+                "WARNING: ASAN is set but not first in LD_PRELOAD. "
+                "Preload it first or clear LD_PRELOAD for normal runs.\n"
+            )
+        return
+
+    if asan_opts:
+        sys.stderr.write(
+            "WARNING: ASAN_OPTIONS is set but libasan is not preloaded. "
+            "Preload libasan or clear ASAN_OPTIONS.\n"
+        )
+
 # NOTE: GUI and other C-extension imports are intentionally deferred until runtime
 # after the environment check — this prevents the dynamic loader from pulling
 # in incompatible libraries and producing obscure symbol lookup errors.
 
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format='%(levelname)s:%(name)s: %(message)s')
 
 def main():
     """
@@ -92,12 +159,15 @@ def main():
             sys.stderr.write("\nIf you want the application to attempt to sanitize these variables automatically, reply and I can add an opt-in flag.\n")
             return 2
 
+        _warn_asan_preload()
+        _warn_missing_iec61850_library()
+
         # Defer heavy GUI imports until after env validation to avoid crashing the process
-        from PySide6.QtWidgets import QApplication
-        from PySide6.QtGui import QFont
-        from src.ui.main_window import MainWindow
-        from src.core.device_manager import DeviceManager
-        from src.core.app_controller import AppController
+        from PySide6.QtWidgets import QApplication  # type: ignore
+        from PySide6.QtGui import QFont  # type: ignore
+        from src.ui.main_window import MainWindow  # type: ignore
+        from src.core.device_manager import DeviceManager  # type: ignore
+        from src.core.app_controller import AppController  # type: ignore
 
         print("Initializing QApplication...")
         app = QApplication(sys.argv)
@@ -118,7 +188,7 @@ def main():
         
         # Connect Python Logging to event log widget
         # Centralized via QtLogHandler which signals the UI
-        from src.core.logging_handler import QtLogHandler
+        from src.core.logging_handler import QtLogHandler  # type: ignore
         qt_handler = QtLogHandler()
         if hasattr(window, 'event_log_widget'):
             # This is the only place Python logs are connected to the UI
@@ -132,6 +202,15 @@ def main():
         # Start the controller
         print("Starting controller...")
         controller.start_application()
+
+        # Optional developer/debug hook: force a reset on startup when enabled
+        if os.environ.get("SCADAScout_DEBUG_RESET_LAYOUT") in ("1", "true", "True"):
+            try:
+                window._on_reset_layout()
+                import logging as _logging
+                _logging.getLogger(__name__).info("SCADAScout_DEBUG_RESET_LAYOUT: invoked _on_reset_layout() at startup")
+            except Exception:
+                pass
 
         # Ensure controller can clean up background threads on exit
         app.aboutToQuit.connect(controller.shutdown)
@@ -159,4 +238,4 @@ def main():
         return 1
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

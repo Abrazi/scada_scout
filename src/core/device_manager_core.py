@@ -2,7 +2,8 @@ import logging
 import json
 import os
 import threading
-from typing import List, Dict, Optional, Any
+import tempfile
+from typing import List, Dict, Optional, Any, TYPE_CHECKING
 
 from src.core.events import EventEmitter
 from src.models.device_models import Device, DeviceConfig, DeviceType, Node, Signal, SignalQuality
@@ -10,6 +11,9 @@ from src.protocols.base_protocol import BaseProtocol
 from src.core.subscription_manager import IECSubscriptionManager
 from src.core.script_tag_manager import ScriptTagManager
 from src.core.variable_manager import VariableManager
+
+if TYPE_CHECKING:
+    from src.core.event_logger import EventLogger
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +27,7 @@ class DeviceManagerCore(EventEmitter):
         super().__init__()
         self._devices: Dict[str, Device] = {}
         self._protocols: Dict[str, BaseProtocol] = {}
-        self.event_logger = None 
+        self.event_logger: Optional['EventLogger'] = None 
         self.protocol_workers: Dict[str, object] = {}
         self.config_path = config_path
         self.folder_descriptions: Dict[str, str] = {} # folder_name -> description
@@ -31,6 +35,8 @@ class DeviceManagerCore(EventEmitter):
         self._script_manager = None
         self._script_tag_manager = ScriptTagManager(self)
         self._saved_scripts = {}
+        self._iec61131_manager = None
+        self._saved_iec61131_scripts = {}
         # Variable manager (script-scoped and global variables bound to device signals)
         self._variable_manager = VariableManager(self)
         # Executor for background SCD parsing (lazy-created)
@@ -40,6 +46,11 @@ class DeviceManagerCore(EventEmitter):
             self._load_user_scripts()
         except Exception:
             logger.exception("Failed to load persisted user scripts")
+
+        try:
+            self._load_iec61131_scripts()
+        except Exception:
+            logger.exception("Failed to load persisted IEC 61131 scripts")
         
         # Authoritative Subscription Manager
         self.subscription_manager = IECSubscriptionManager()
@@ -423,15 +434,15 @@ class DeviceManagerCore(EventEmitter):
         fut.add_done_callback(_on_done)
         return fut
 
-    def clear_all_devices(self):
+    def clear_all_devices(self, save: bool = True):
         """Remove all devices and cleanup protocols and workers."""
         # Signal start of batch clear
         self.emit("batch_clear_started")
-        
+
         names = list(self._devices.keys())
         for name in names:
             try:
-                self.remove_device(name)
+                self.remove_device(name, save=False)
             except Exception:
                 logger.exception(f"Error removing device during clear_all_devices: {name}")
 
@@ -463,6 +474,12 @@ class DeviceManagerCore(EventEmitter):
             pass
 
         try:
+            if save:
+                self.save_configuration()
+        except Exception:
+            pass
+
+        try:
             self.emit("project_cleared")
         except Exception:
             pass
@@ -470,16 +487,34 @@ class DeviceManagerCore(EventEmitter):
     def save_configuration(self, path: Optional[str] = None):
         """Saves current state to a JSON file."""
         target_path = path or self.config_path
+        tmp_path = None
         try:
             configs = [d.config.to_dict() for d in self._devices.values()]
             data = {
                 'devices': configs,
                 'folders': self.folder_descriptions
             }
-            with open(target_path, 'w') as f:
-                json.dump(data, f, indent=4)
+            target_dir = os.path.dirname(os.path.abspath(target_path)) or "."
+            os.makedirs(target_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                delete=False,
+                dir=target_dir,
+                prefix='.devices.',
+                suffix='.json'
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                json.dump(data, tmp_file, indent=4)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, target_path)
             logger.info(f"Configuration saved to {target_path}")
         except Exception as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
             logger.error(f"Failed to save configuration: {e}")
 
     def load_configuration(self, path: Optional[str] = None):
@@ -488,8 +523,12 @@ class DeviceManagerCore(EventEmitter):
         if not os.path.exists(target_path):
             logger.info(f"No configuration file found at {target_path}")
             return
-            
-        self.emit("project_cleared")
+
+        # Clear existing state without persisting on disk.
+        try:
+            self.clear_all_devices(save=False)
+        except Exception:
+            pass
 
         try:
             with open(target_path, 'r') as f:
@@ -567,7 +606,9 @@ class DeviceManagerCore(EventEmitter):
                 
                 self.protocol_workers[device_name] = iec_worker
 
-        elif device.config.device_type in [DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER]:
+        elif device.config.device_type in [DeviceType.MODBUS_TCP, DeviceType.MODBUS_SERVER,
+                                            DeviceType.MODBUS_RTU_MASTER, DeviceType.MODBUS_RTU_SLAVE,
+                                            DeviceType.MODBUS_RTU_SIMULATOR]:
             modbus_worker = ModbusWorker(protocol, device_name)
             t_mb = threading.Thread(target=modbus_worker.run, daemon=True)
             t_mb.start()
@@ -634,6 +675,15 @@ class DeviceManagerCore(EventEmitter):
         elif config.device_type == DeviceType.MODBUS_SERVER:
             from src.protocols.modbus.server_adapter import ModbusServerAdapter
             return ModbusServerAdapter(config, event_logger=self.event_logger)
+        elif config.device_type == DeviceType.MODBUS_RTU_MASTER:
+            from src.protocols.modbus.rtu.master_adapter import ModbusRTUMasterAdapter
+            return ModbusRTUMasterAdapter(config, event_logger=self.event_logger)
+        elif config.device_type == DeviceType.MODBUS_RTU_SLAVE:
+            from src.protocols.modbus.rtu.slave_adapter import ModbusRTUSlaveAdapter
+            return ModbusRTUSlaveAdapter(config, event_logger=self.event_logger, simulation=False)
+        elif config.device_type == DeviceType.MODBUS_RTU_SIMULATOR:
+            from src.protocols.modbus.rtu.slave_adapter import ModbusRTUSlaveAdapter
+            return ModbusRTUSlaveAdapter(config, event_logger=self.event_logger, simulation=True)
         # OPC (opt-in): adapters are guarded and will raise a clear error if
         # optional dependencies are missing. This keeps the core non-invasive.
         elif config.device_type == DeviceType.OPC_UA_CLIENT:
@@ -654,6 +704,11 @@ class DeviceManagerCore(EventEmitter):
         """Internal callback when a protocol pushes data."""
         if not getattr(signal, 'unique_address', ''):
             signal.unique_address = f"{device_name}::{signal.address}"
+        # Sync connection status based on signal quality (avoids stale UI state).
+        if signal.quality == SignalQuality.NOT_CONNECTED:
+            self.update_connection_status(device_name, False)
+        elif signal.quality == SignalQuality.GOOD:
+            self.update_connection_status(device_name, True)
         if self.event_logger:
             self.event_logger.debug("DeviceManager", f"Received update for {signal.address} Value={signal.value}")
         self.emit("signal_updated", device_name, signal)
@@ -661,6 +716,8 @@ class DeviceManagerCore(EventEmitter):
     def update_connection_status(self, device_name: str, connected: bool):
         device = self._devices.get(device_name)
         if device:
+            if device.connected == connected:
+                return
             device.connected = connected
             self.emit("device_status_changed", device_name, connected)
             logger.info(f"Device {device_name} connected: {connected}")
@@ -714,13 +771,23 @@ class DeviceManagerCore(EventEmitter):
             return None
 
     def write_signal(self, device_name: str, signal: Signal, value: Any) -> bool:
+        print(f"[DM DEBUG] write_signal called for device: {device_name}, signal: {signal.address}")
         protocol = self._protocols.get(device_name)
-        if not protocol or not hasattr(protocol, 'write_signal'):
+        if not protocol:
+            print(f"[DM DEBUG] protocol not found for {device_name}")
             return False
+        if not hasattr(protocol, 'write_signal'):
+            print(f"[DM DEBUG] protocol {type(protocol)} has no write_signal")
+            return False
+            
+        print(f"[DM DEBUG] delegating write to protocol {type(protocol)}")
         try:
-            return bool(protocol.write_signal(signal, value))
+            res = protocol.write_signal(signal, value)
+            print(f"[DM DEBUG] protocol.write_signal returned {res}")
+            return bool(res)
         except Exception as e:
             logger.warning(f"Failed to write signal {signal.address} to {device_name}: {e}")
+            print(f"[DM DEBUG] exception in write: {e}")
             return False
 
     def parse_unique_address(self, unique_address: str):
@@ -761,6 +828,16 @@ class DeviceManagerCore(EventEmitter):
             logger.exception("Failed to persist user script on start")
         self._script_manager.start_script(name, code, interval)
 
+    def start_iec61131_script(self, name: str, code: str, interval: float = 0.5):
+        if not self._iec61131_manager:
+            from src.core.iec61131_runtime import IEC61131ScriptManager
+            self._iec61131_manager = IEC61131ScriptManager(self.event_logger)
+        try:
+            self.save_iec61131_script(name, code, interval)
+        except Exception:
+            logger.exception("Failed to persist IEC 61131 script on start")
+        self._iec61131_manager.start_script(name, code, interval)
+
     # --- User script persistence ---
     def _scripts_file_path(self):
         try:
@@ -769,6 +846,14 @@ class DeviceManagerCore(EventEmitter):
             return os.path.join(folder, 'user_scripts.json')
         except Exception:
             return 'user_scripts.json'
+
+    def _iec61131_scripts_file_path(self):
+        try:
+            cfg = os.path.abspath(self.config_path)
+            folder = os.path.dirname(cfg)
+            return os.path.join(folder, 'iec61131_scripts.json')
+        except Exception:
+            return 'iec61131_scripts.json'
 
     def _load_user_scripts(self):
         path = self._scripts_file_path()
@@ -862,6 +947,54 @@ class DeviceManagerCore(EventEmitter):
         except Exception:
             logger.exception('Failed to persist user script')
 
+    def _load_iec61131_scripts(self):
+        path = self._iec61131_scripts_file_path()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, 'r') as f:
+                data = json.load(f)
+            scripts = {}
+            for entry in data or []:
+                name = entry.get('name')
+                code = entry.get('code', '')
+                interval = entry.get('interval', 0.5)
+                scripts[name] = {'code': code, 'interval': interval}
+            self._saved_iec61131_scripts = scripts
+        except Exception as e:
+            logger.error(f"Failed to load IEC 61131 scripts file: {e}")
+
+    def _save_iec61131_scripts_file(self):
+        path = self._iec61131_scripts_file_path()
+        data = []
+        for name, meta in (self._saved_iec61131_scripts or {}).items():
+            data.append({'name': name, 'code': meta.get('code', ''), 'interval': meta.get('interval', 0.5)})
+        try:
+            with open(path, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.error(f"Failed to save IEC 61131 scripts file: {e}")
+
+    def save_iec61131_script(self, name: str, code: str, interval: float = 0.5):
+        if not name:
+            raise ValueError('IEC 61131 script name required')
+        self._saved_iec61131_scripts[name] = {'code': code, 'interval': interval}
+        try:
+            self._save_iec61131_scripts_file()
+        except Exception:
+            logger.exception('Failed to persist IEC 61131 script')
+
+    def delete_iec61131_script(self, name: str):
+        if name in self._saved_iec61131_scripts:
+            del self._saved_iec61131_scripts[name]
+            try:
+                self._save_iec61131_scripts_file()
+            except Exception:
+                logger.exception('Failed to delete IEC 61131 script from disk')
+
+    def get_saved_iec61131_scripts(self):
+        return dict(self._saved_iec61131_scripts)
+
     def delete_user_script(self, name: str):
         if name in self._saved_scripts:
             del self._saved_scripts[name]
@@ -877,6 +1010,12 @@ class DeviceManagerCore(EventEmitter):
         from src.core.script_runtime import run_script_once
         run_script_once(code, self, self.event_logger)
 
+    def run_iec61131_script_once(self, name: str, code: str):
+        if not self._iec61131_manager:
+            from src.core.iec61131_runtime import IEC61131ScriptManager
+            self._iec61131_manager = IEC61131ScriptManager(self.event_logger)
+        self._iec61131_manager.run_once(name, code)
+
     def stop_user_script(self, name: str):
         if self._script_manager:
             # Ensure any script-scoped variables are stopped/cleaned
@@ -886,6 +1025,10 @@ class DeviceManagerCore(EventEmitter):
             except Exception:
                 pass
             self._script_manager.stop_script(name)
+
+    def stop_iec61131_script(self, name: str):
+        if self._iec61131_manager:
+            self._iec61131_manager.stop_script(name)
 
     def stop_all_user_scripts(self):
         if self._script_manager:
@@ -899,10 +1042,19 @@ class DeviceManagerCore(EventEmitter):
                 except Exception:
                     pass
 
+    def stop_all_iec61131_scripts(self):
+        if self._iec61131_manager:
+            self._iec61131_manager.stop_all()
+
     def list_user_scripts(self):
         if not self._script_manager:
             return []
         return self._script_manager.list_scripts()
+
+    def list_iec61131_scripts(self):
+        if not self._iec61131_manager:
+            return []
+        return self._iec61131_manager.list_scripts()
 
     # VariableManager convenience helpers (preferred: use ctx.bind_variable from scripts)
     def create_variable(self, owner: Optional[str], name: str, unique_address: str, mode: str = 'on_demand', interval_ms: Optional[int] = None):

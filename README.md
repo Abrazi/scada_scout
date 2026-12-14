@@ -19,6 +19,19 @@ pip install -r requirements.txt
 python src/main.py
 ```
 
+### Build a Windows executable
+
+After installing the project dependencies, install PyInstaller and build from
+the repository root in PowerShell:
+
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --clean --noconfirm SCADA_Scout.spec
+```
+
+The standalone executable is created at `dist\SCADA_Scout.exe`. User
+configuration files such as `devices.json` are not bundled.
+
 ### Optional: OPC UA support
 
 OPC UA is provided as an opt-in extension (server + client). To install the
@@ -51,11 +64,35 @@ This project uses the native `libiec61850` library with **pure Python ctypes bin
 
 ## 📖 Documentation
 
-See the following files for detailed information:
+### Setup & Installation
 - `IEC61850_SETUP.md` - IEC 61850 library installation guide
 - `CROSS_PLATFORM_INSTALLATION.md` - Installation guide
+
+### Protocol Guides
 - `MODBUS_TCP_GUIDE.md` - Modbus usage
 - `MODBUS_SLAVE_SERVER_GUIDE.md` - Server mode
+- **`IEC61850_SBO_CONTROL_FIX.md`** - ⭐ IEC 61850 control operations (SBO) - Complete guide
+- **`QUICK_REFERENCE_CONTROL.md`** - ⭐ IEC 61850 control quick reference
+
+### Control Operations (IEC 61850)
+**NEW:** Fixed implementation for IEC 61850 SBO (Select-Before-Operate) control:
+- ✅ Correct `.Oper.ctlVal` path handling
+- ✅ Proper SBO sequence (Select → Operate)
+- ✅ Complete control parameter support
+- ✅ Automatic control model detection
+
+**Quick Start:**
+```python
+from protocols.iec61850.control_client_fixed import IEC61850ControlClient
+client = IEC61850ControlClient(connection)
+client.control("LD0/CSWI1.Pos", True)  # Automatic SBO handling
+```
+
+**Files:**
+- `src/protocols/iec61850/control_client_fixed.py` - Fixed control client implementation
+- `test_control_fixed.py` - Comprehensive test suite
+- `INTEGRATION_SNIPPET.py` - Integration examples
+- `IMPLEMENTATION_SUMMARY.md` - Complete implementation details
 
 ## ✨ Features
 
