@@ -13,6 +13,7 @@ collect_ignore = [
     "test_abb_icd.py",          # script: hard-coded local ICD path
     "test_icd_extraction.py",   # script: hard-coded local SCD path
     "test_pyiec61850.py",       # script: calls sys.exit, needs pyiec61850 SWIG module
+    "test_iec61850_wrapper.py", # script: needs a 'wrapper' fixture that does not exist
 ]
 
 
