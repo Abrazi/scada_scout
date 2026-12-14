@@ -1,0 +1,14 @@
+[package]
+name = "scout-cli"
+description = "SCADA Scout command-line tools (read-only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "scout"
+path = "src/main.rs"
+
+[dependencies]
+scout-core = { path = "../scout-core" }

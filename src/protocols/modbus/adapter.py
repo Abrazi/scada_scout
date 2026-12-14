@@ -2,6 +2,7 @@
 Modbus TCP Protocol Adapter
 Supports reading and writing Modbus TCP devices
 """
+from src.protocols.modbus.compat import unit_kw
 import logging
 import struct
 from datetime import datetime
@@ -91,7 +92,7 @@ class ModbusTCPAdapter(BaseProtocol):
             
             if self.client.connected:
                 # Test connection with a simple read
-                test_result = self.client.read_holding_registers(0, count=1, device_id=self.unit_id)
+                test_result = self.client.read_holding_registers(0, count=1, **unit_kw(self.client.read_holding_registers, self.unit_id))
                 if test_result.isError():
                     # Connection OK but device returned error (might be normal)
                     if self.event_logger:
@@ -314,13 +315,13 @@ class ModbusTCPAdapter(BaseProtocol):
             # Execute read based on function code
             result = None
             if func_code == 1:  # Read Coils
-                result = self.client.read_coils(address, count=count, device_id=unit_id)
+                result = self.client.read_coils(address, count=count, **unit_kw(self.client.read_coils, unit_id))
             elif func_code == 2:  # Read Discrete Inputs
-                result = self.client.read_discrete_inputs(address, count=count, device_id=unit_id)
+                result = self.client.read_discrete_inputs(address, count=count, **unit_kw(self.client.read_discrete_inputs, unit_id))
             elif func_code == 3:  # Read Holding Registers
-                result = self.client.read_holding_registers(address, count=count, device_id=unit_id)
+                result = self.client.read_holding_registers(address, count=count, **unit_kw(self.client.read_holding_registers, unit_id))
             elif func_code == 4:  # Read Input Registers
-                result = self.client.read_input_registers(address, count=count, device_id=unit_id)
+                result = self.client.read_input_registers(address, count=count, **unit_kw(self.client.read_input_registers, unit_id))
             else:
                 signal.quality = SignalQuality.INVALID
                 signal.error = f"Unsupported function code: {func_code}"
@@ -418,7 +419,7 @@ class ModbusTCPAdapter(BaseProtocol):
                 # FC 05: Write Single Coil, FC 06: Write Single Register, FC 15: Write Multiple Coils, FC 16: Write Multiple Registers
                 if func_code == 1:  # Write Single Coil (mapped to internally as FC 05)
                     bool_value = bool(value)
-                    result = self.client.write_coil(address, bool_value, device_id=unit_id)
+                    result = self.client.write_coil(address, bool_value, **unit_kw(self.client.write_coil, unit_id))
                 
                 elif func_code == 3:  # Write Holding Register(s) (mapped to internally as FC 06 or 16)
                     # Encode value based on data type
@@ -431,9 +432,9 @@ class ModbusTCPAdapter(BaseProtocol):
                     )
                     
                     if len(registers) == 1:
-                        result = self.client.write_register(address, registers[0], device_id=unit_id)
+                        result = self.client.write_register(address, registers[0], **unit_kw(self.client.write_register, unit_id))
                     else:
-                        result = self.client.write_registers(address, registers, device_id=unit_id)
+                        result = self.client.write_registers(address, registers, **unit_kw(self.client.write_registers, unit_id))
                 
                 else:
                     if self.event_logger:

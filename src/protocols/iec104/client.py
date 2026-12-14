@@ -9,9 +9,17 @@ from src.models.device_models import DeviceConfig, Node, Signal, SignalType, Sig
 
 class IEC104Client(BaseProtocol):
     """
-    Simulated IEC 60870-5-104 Client.
-    Generates realistic looking telemetry data for testing.
+    PLACEHOLDER - NOT AN IEC 60870-5-104 IMPLEMENTATION.
+
+    No TCP connection is opened and no APCI/ASDU is exchanged: connect()
+    always "succeeds" and values are random. It exists only as a UI demo.
+    The device tree and every signal are labelled SIMULATED so that random
+    data can never be mistaken for field data. A real client (STARTDT/
+    TESTFR, I/S/U frames, k/w windows, t1-t3 timers, GI) is planned in the
+    native core - see docs/AUDIT_AND_REDESIGN.md.
     """
+
+    SIM_LABEL = "[SIMULATED - no IEC 104 stack]"
     def __init__(self, config: DeviceConfig):
         super().__init__(config)
         self._connected = False
@@ -21,6 +29,10 @@ class IEC104Client(BaseProtocol):
 
     def connect(self) -> bool:
         """Simulates connection delay and success."""
+        import logging
+        logging.getLogger(__name__).warning(
+            "IEC 104 device '%s' is a SIMULATION: no connection to %s is made and all values are random",
+            getattr(self.config, "name", "?"), getattr(self.config, "ip_address", "?"))
         time.sleep(0.5) # Fake network delay
         self._connected = True
         self._start_simulation()
@@ -34,7 +46,7 @@ class IEC104Client(BaseProtocol):
 
     def discover(self) -> Node:
         """Returns a fixed structure mimicking a Substation RTU."""
-        root = Node(name="RTU_Root")
+        root = Node(name="RTU_Root " + self.SIM_LABEL, description="Simulated data - not from a field device")
         
         # M_ME_NC_1 (Measured Values)
         measurements = Node(name="Measurements")
@@ -53,6 +65,8 @@ class IEC104Client(BaseProtocol):
         status.signals.append(sig_cb)
         self._signals.append(sig_cb)
         
+        for sig in self._signals:
+            sig.description = f"{self.SIM_LABEL} {sig.description}"
         root.children.extend([measurements, status])
         return root
 

@@ -63,13 +63,13 @@ class IEC61850Adapter(BaseProtocol):
         ping_success = self._ping_device()
         
         if not ping_success:
+            # ICMP is commonly blocked by substation firewalls / IED hardening
+            # while MMS (TCP 102) is permitted. A failed ping is diagnostic
+            # information only; it must not prevent the MMS association attempt.
             if self.event_logger:
-                self.event_logger.error("Connection", f"❌ Ping FAILED - Device {self.config.ip_address} is not reachable")
-            logger.error(f"Ping failed for {self.config.ip_address}")
-            self.connected = False
-            return False
-        
-        if self.event_logger:
+                self.event_logger.warning("Connection", f"⚠ Ping to {self.config.ip_address} got no reply (ICMP may be filtered) - continuing with TCP/MMS")
+            logger.warning(f"Ping failed for {self.config.ip_address}; continuing with TCP/MMS")
+        elif self.event_logger:
             self.event_logger.info("Connection", f"✓ Ping successful - Device is reachable")
         
         # Step 2: TCP port check
@@ -228,9 +228,9 @@ class IEC61850Adapter(BaseProtocol):
             # Determine ping command based on OS
             is_windows = platform.system().lower() == 'windows'
             param = '-n' if is_windows else '-c'
-            timeout_param = '-w' if is_windows else '-W'
-            # Send 2 pings with 1 second timeout (1000ms on Windows, 1000ms on Unix)
-            command = ['ping', param, '2', timeout_param, '1000', self.config.ip_address]
+            # Per-reply timeout: Windows '-w' is in milliseconds, Linux iputils '-W' in seconds.
+            timeout_args = ['-w', '1000'] if is_windows else ['-W', '1']
+            command = ['ping', param, '2', *timeout_args, self.config.ip_address]
             
             result = subprocess.run(
                 command,
@@ -243,8 +243,7 @@ class IEC61850Adapter(BaseProtocol):
             
         except Exception as e:
             logger.warning(f"Ping check failed with exception: {e}")
-            # If ping fails, we'll try to connect anyway
-            return True  # Don't block connection on ping failure
+            return False
     
     def _check_port(self) -> bool:
         """Check if TCP port is reachable."""
@@ -427,7 +426,8 @@ class IEC61850Adapter(BaseProtocol):
                     address=parent_path,
                     signal_type=sig_type,
                     access=access,
-                    description=f"FC={fc_name}"
+                    description=f"FC={fc_name}",
+                    fc=fc_name
                 ))
                 return
 
@@ -482,7 +482,8 @@ class IEC61850Adapter(BaseProtocol):
                         address=full_path,
                         signal_type=sig_type,
                         access=access,
-                        description=f"FC={fc_name}"
+                        description=f"FC={fc_name}",
+                        fc=fc_name
                     ))
                 else:
                     # It's likely a struct (mag, cVal, phsA, etc.)
@@ -503,7 +504,8 @@ class IEC61850Adapter(BaseProtocol):
                             name=child,
                             address=full_path,
                             access="RO",
-                            description=f"FC={fc_name} (Unknown)"
+                            description=f"FC={fc_name} (Unknown)",
+                            fc=fc_name
                         ))
 
         except Exception as e:
@@ -668,7 +670,8 @@ class IEC61850Adapter(BaseProtocol):
                                                                 address=full_da_path,
                                                                 signal_type=sig_type,
                                                                 access=access,
-                                                                description=f"FC={fc_name}"
+                                                                description=f"FC={fc_name}",
+                                                                fc=fc_name
                                                             ))
                                                         else:
                                                             # Recurse
@@ -682,7 +685,8 @@ class IEC61850Adapter(BaseProtocol):
                                                                     name=da_name,
                                                                     address=full_da_path,
                                                                     access="RO",
-                                                                    description=f"FC={fc_name}"
+                                                                    description=f"FC={fc_name}",
+                                                                    fc=fc_name
                                                                 ))
                                                     
                                                     found_signals = True
@@ -3443,26 +3447,53 @@ class IEC61850Adapter(BaseProtocol):
             self._last_control_error = f"Fallback operate exception: {e}"
             return False
 
+    # Functional constraints that a generic (non-control) write may target.
+    # Control objects (FC=CO) must go through the control service so the
+    # IED's ctlModel (direct / SBO, normal / enhanced security) is honoured.
+    _WRITABLE_FCS = ("SP", "SV", "CF", "DC", "SE", "BL", "RP", "BR", "GO", "LG")
+
+    def _resolve_write_fc(self, signal: Signal) -> Optional[int]:
+        """Map the signal's functional constraint to the libiec61850 enum.
+
+        Returns None when the FC is unknown or not writable. There is no
+        default: writing with a guessed FC either fails or (worse) hits a
+        different attribute namespace on the IED.
+        """
+        fc = (getattr(signal, "fc", "") or "").strip().upper()
+        if fc not in self._WRITABLE_FCS:
+            return None
+        return getattr(iec61850, f"IEC61850_FC_{fc}", None)
+
     def write_signal(self, signal: Signal, value: Any) -> bool:
-        """Generic write for non-control attributes."""
+        """Generic write for non-control attributes (uses the signal's own FC)."""
         if not self.connected: return False
         
-        # Check if it's actually a control and redirect
-        obj_ref = self._get_control_object_reference(signal.address)
-        # If it's a known control DA, use operate/select
-        if "ctlVal" in signal.address or "Oper" in signal.address:
-            return self.operate(signal, value)
+        # Control objects: route through the control service, which reads the
+        # ctlModel and performs SELECT before OPERATE when the IED requires it.
+        if "ctlVal" in signal.address or ".Oper" in signal.address or (getattr(signal, "fc", "") or "").upper() == "CO":
+            return self.send_command(signal, value)
+
+        fc_enum = self._resolve_write_fc(signal)
+        if fc_enum is None:
+            msg = (f"Write refused for {signal.address}: functional constraint "
+                   f"'{getattr(signal, 'fc', '')}' is missing or not writable")
+            logger.warning(msg)
+            if self.event_logger:
+                self.event_logger.warning("IEC61850", msg)
+            return False
 
         try:
             mms_value = self._create_mms_value(value, signal)
             if not mms_value: return False
             
-            # Use CF as default for writes (usually settings)
             with self._lock:
-                err = iec61850.IedConnection_writeObject(self.connection, signal.address, iec61850.IEC61850_FC_CF, mms_value)
+                err = iec61850.IedConnection_writeObject(self.connection, signal.address, fc_enum, mms_value)
                 iec61850.MmsValue_delete(mms_value)
+            if err != iec61850.IED_ERROR_OK and self.event_logger:
+                self.event_logger.error("IEC61850", f"Write {signal.address} [{signal.fc}] failed, IedClientError={err}")
             return err == iec61850.IED_ERROR_OK
-        except:
+        except Exception as e:
+            logger.error(f"Write {signal.address} failed: {e}")
             return False
 
     def _detect_vendor_pre_connect(self):
