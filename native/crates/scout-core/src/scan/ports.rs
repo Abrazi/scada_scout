@@ -46,6 +46,10 @@ pub struct PortResult {
     pub state: PortState,
 }
 
+/// Note: on Windows a refused connection is only reported after the stack's
+/// SYN retries (about 2 s even on loopback). With a shorter `timeout` a closed
+/// port is reported as `Filtered`, so `Filtered` means "no answer within the
+/// timeout", not proof of a firewall.
 pub fn check(addr: SocketAddr, timeout: Duration) -> PortState {
     let t0 = Instant::now();
     match TcpStream::connect_timeout(&addr, timeout) {
@@ -95,7 +99,9 @@ mod tests {
         let open = l.local_addr().unwrap();
         assert!(matches!(check(open, Duration::from_secs(1)), PortState::Open { .. }));
         drop(l);
-        // Port just released: expect refused on loopback.
-        assert_eq!(check(open, Duration::from_secs(1)), PortState::Closed);
+        // Port just released: expect refused on loopback. Windows retransmits
+        // the SYN after an RST (~2 s on loopback) before reporting
+        // WSAECONNREFUSED, so the timeout must exceed that.
+        assert_eq!(check(open, Duration::from_secs(5)), PortState::Closed);
     }
 }
