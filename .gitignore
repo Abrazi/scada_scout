@@ -36,3 +36,6 @@ env/
 # Project specific
 logs/
 *.log
+
+# Rust native core
+native/target/

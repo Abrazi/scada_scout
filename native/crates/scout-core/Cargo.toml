@@ -1,0 +1,12 @@
+[package]
+name = "scout-core"
+description = "SCADA Scout protocol core: Modbus codec/planner/read-only probe, IEC 61850 GOOSE decoder, cyclic timing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_Media"] }

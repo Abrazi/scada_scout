@@ -63,13 +63,13 @@ class IEC61850Adapter(BaseProtocol):
         ping_success = self._ping_device()
         
         if not ping_success:
+            # ICMP is commonly blocked by substation firewalls / IED hardening
+            # while MMS (TCP 102) is permitted. A failed ping is diagnostic
+            # information only; it must not prevent the MMS association attempt.
             if self.event_logger:
-                self.event_logger.error("Connection", f"❌ Ping FAILED - Device {self.config.ip_address} is not reachable")
-            logger.error(f"Ping failed for {self.config.ip_address}")
-            self.connected = False
-            return False
-        
-        if self.event_logger:
+                self.event_logger.warning("Connection", f"⚠ Ping to {self.config.ip_address} got no reply (ICMP may be filtered) - continuing with TCP/MMS")
+            logger.warning(f"Ping failed for {self.config.ip_address}; continuing with TCP/MMS")
+        elif self.event_logger:
             self.event_logger.info("Connection", f"✓ Ping successful - Device is reachable")
         
         # Step 2: TCP port check
@@ -228,9 +228,9 @@ class IEC61850Adapter(BaseProtocol):
             # Determine ping command based on OS
             is_windows = platform.system().lower() == 'windows'
             param = '-n' if is_windows else '-c'
-            timeout_param = '-w' if is_windows else '-W'
-            # Send 2 pings with 1 second timeout (1000ms on Windows, 1000ms on Unix)
-            command = ['ping', param, '2', timeout_param, '1000', self.config.ip_address]
+            # Per-reply timeout: Windows '-w' is in milliseconds, Linux iputils '-W' in seconds.
+            timeout_args = ['-w', '1000'] if is_windows else ['-W', '1']
+            command = ['ping', param, '2', *timeout_args, self.config.ip_address]
             
             result = subprocess.run(
                 command,
@@ -243,8 +243,7 @@ class IEC61850Adapter(BaseProtocol):
             
         except Exception as e:
             logger.warning(f"Ping check failed with exception: {e}")
-            # If ping fails, we'll try to connect anyway
-            return True  # Don't block connection on ping failure
+            return False
     
     def _check_port(self) -> bool:
         """Check if TCP port is reachable."""
@@ -433,7 +432,8 @@ class IEC61850Adapter(BaseProtocol):
                     address=parent_path,
                     signal_type=sig_type,
                     access=access,
-                    description=f"FC={fc_name}"
+                    description=f"FC={fc_name}",
+                    fc=fc_name
                 ))
                 return
 
@@ -488,7 +488,8 @@ class IEC61850Adapter(BaseProtocol):
                         address=full_path,
                         signal_type=sig_type,
                         access=access,
-                        description=f"FC={fc_name}"
+                        description=f"FC={fc_name}",
+                        fc=fc_name
                     ))
                 else:
                     # It's likely a struct (mag, cVal, phsA, etc.)
@@ -509,7 +510,8 @@ class IEC61850Adapter(BaseProtocol):
                             name=child,
                             address=full_path,
                             access="RO",
-                            description=f"FC={fc_name} (Unknown)"
+                            description=f"FC={fc_name} (Unknown)",
+                            fc=fc_name
                         ))
 
         except Exception as e:
@@ -674,7 +676,8 @@ class IEC61850Adapter(BaseProtocol):
                                                                 address=full_da_path,
                                                                 signal_type=sig_type,
                                                                 access=access,
-                                                                description=f"FC={fc_name}"
+                                                                description=f"FC={fc_name}",
+                                                                fc=fc_name
                                                             ))
                                                         else:
                                                             # Recurse
@@ -688,7 +691,8 @@ class IEC61850Adapter(BaseProtocol):
                                                                     name=da_name,
                                                                     address=full_da_path,
                                                                     access="RO",
-                                                                    description=f"FC={fc_name}"
+                                                                    description=f"FC={fc_name}",
+                                                                    fc=fc_name
                                                                 ))
                                                     
                                                     found_signals = True
@@ -2019,7 +2023,6 @@ class IEC61850Adapter(BaseProtocol):
                     skip_ctlnum_read = getattr(self, '_skip_ctlnum_read', False)
                     
                     if not skip_ctlnum_read:
-                        pass  # uses module-level time (a local import made it unbound)
                         time.sleep(0.05) # Give IED 50ms to update SBOw
                         try:
                              # Some IEDs expose the assigned ctlNum in the DO. Use FC=ST.
@@ -3038,7 +3041,9 @@ class IEC61850Adapter(BaseProtocol):
         - Accepts optional `params` overrides (originator_id, originator_cat).
         - Falls back to ctx attributes, then to defaults.
         - origin_cat must be between 1 and 7; default 3 (Remote)
-        - origin_id default is "IEDScout"; treat "ScadaScout" as placeholder
+        - origin_id default is "SCADAScout" (orIdent is free text, OCTET STRING64,
+          per IEC 61850-7-2; it identifies this client in the IED event log);
+          the legacy placeholder "ScadaScout" is mapped to it
         """
         params = params or {}
         default_cat = 3
@@ -3083,13 +3088,15 @@ class IEC61850Adapter(BaseProtocol):
         return num % 256
 
     def _wait_for_ctlnum(self, ctx, object_ref: str, timeout_ms: int = 600) -> bool:
-        """Wait up to timeout_ms for the IED-assigned ctlNum to become available.
+        """Try to read back the ctlNum last written to the control object.
 
-        Strategy (in order):
-        - poll `{sbo_ref}.ctlNum` if ctx.sbo_reference available
+        Note: ctlNum is set by the *client* (IEC 61850-7-2); the IED does not
+        assign it. Some servers allow reading SBOw/Oper (FC=CO) and return the
+        last value written, which lets a manual fallback stay in sequence.
+        Strategy (in order), read-only:
+        - poll `{sbo_ref}.ctlNum` (FC=CO) if ctx.sbo_reference available
+        - read the SBO structure and take element[3] (assumes no operTm)
         - poll `{object_ref}.ctlNum`
-        - try reading full SBO structure and extract element[3]
-        - if native async select callback is available, invoke it once and wait briefly
 
         Returns True and updates ctx.ctl_num when a non-None ctlNum is found. Returns False on timeout.
         """
@@ -3103,14 +3110,14 @@ class IEC61850Adapter(BaseProtocol):
             sbo = getattr(ctx, 'sbo_reference', None)
             if sbo:
                 try:
-                    v, e = iec61850.IedConnection_readInt32Value(self.connection, f"{sbo}.ctlNum", iec61850.IEC61850_FC_ST)
+                    v, e = iec61850.IedConnection_readInt32Value(self.connection, f"{sbo}.ctlNum", iec61850.IEC61850_FC_CO)
                     if e == iec61850.IED_ERROR_OK and v is not None:
                         return int(v) % 256
                 except Exception:
                     pass
                 # try reading full structure
                 try:
-                    m = iec61850.IedConnection_readObject(self.connection, f"{sbo}", iec61850.IEC61850_FC_ST)
+                    m = iec61850.IedConnection_readObject(self.connection, f"{sbo}", iec61850.IEC61850_FC_CO)
                     if m:
                         try:
                             elem = iec61850.MmsValue_getElement(m, 3)
@@ -3148,130 +3155,16 @@ class IEC61850Adapter(BaseProtocol):
                 return True
             time.sleep(0.08)
 
-        # last-resort: try async ControlObjectClient_selectAsync to capture ControlAction ctlNum
-        try:
-            if self.event_logger: self.event_logger.debug("IEC61850", "_wait_for_ctlnum: entering async fallback")
-            has_sv = hasattr(iec61850, 'ControlObjectClient_selectWithValueAsync')
-            has_sa = hasattr(iec61850, 'ControlObjectClient_selectAsync')
-            if has_sv or has_sa:
-                # create a temporary client and call async select to get callback
-                try:
-                    client = iec61850.ControlObjectClient_create(object_ref, self.connection)
-                except Exception as e:
-                    client = None
-                if client:
-                    import threading
-                    ev = threading.Event()
-                    captured = {'ctl': None}
-
-                    def _cb(req_id, action_ptr, err_code, action_type, is_select):
-                        try:
-                            num = iec61850.ControlAction_getCtlNum(action_ptr)
-                            captured['ctl'] = int(num) % 256
-                        except Exception:
-                            captured['ctl'] = None
-                        finally:
-                            ev.set()
-
-                    try:
-                        # prefer selectWithValueAsync when available
-                        invoked = False
-                        invoked_withvalue = False
-                        invoked_select_async = False
-                        if hasattr(iec61850, 'ControlObjectClient_selectWithValueAsync'):
-                            try:
-                                if self.event_logger: self.event_logger.debug("IEC61850", "Invoking ControlObjectClient_selectWithValueAsync for async ctlNum capture")
-                                iec61850.ControlObjectClient_selectWithValueAsync(client, None, None, _cb, None)
-                                invoked = True
-                                invoked_withvalue = True
-                            except Exception:
-                                invoked = False
-                                invoked_withvalue = False
-                        if (not invoked) and hasattr(iec61850, 'ControlObjectClient_selectAsync'):
-                            try:
-                                if self.event_logger: self.event_logger.debug("IEC61850", "Invoking ControlObjectClient_selectAsync for async ctlNum capture")
-                            except Exception:
-                                invoked = False
-                                invoked_select_async = False
-
-                        # Wait briefly for a callback. If selectWithValueAsync was called but did not produce a callback, try selectAsync as a secondary attempt.
-                        if invoked and ev.wait(min(0.5, timeout_ms/1000.0)) and captured['ctl'] is not None:
-                            ctx.ctl_num = captured['ctl']
-                            try: delattr(self, '_last_control_error')
-                            except Exception: pass
-                            if self.event_logger: self.event_logger.debug("IEC61850", f"_wait_for_ctlnum: captured ctlNum={ctx.ctl_num} via async fallback")
-                            return True
-                        # if we called selectWithValueAsync and no callback was received, and selectAsync exists, try it now
-                        elif invoked_withvalue and hasattr(iec61850, 'ControlObjectClient_selectAsync') and (not invoked_select_async):
-                            try:
-                                if self.event_logger: self.event_logger.debug("IEC61850", "Invoked selectWithValueAsync but no callback - falling back to ControlObjectClient_selectAsync")
-                                # reset event & captured and try selectAsync
-                                try:
-                                    ev.clear()
-                                except Exception:
-                                    pass
-                                captured['ctl'] = None
-                                try:
-                                    iec61850.ControlObjectClient_selectAsync(client, None, _cb, None)
-                                    # wait a little longer
-                                    if ev.wait(min(0.5, timeout_ms/1000.0)) and captured['ctl'] is not None:
-                                        ctx.ctl_num = captured['ctl']
-                                        try: delattr(self, '_last_control_error')
-                                        except Exception: pass
-                                        if self.event_logger: self.event_logger.debug("IEC61850", f"_wait_for_ctlnum: captured ctlNum={ctx.ctl_num} via async select fallback")
-                                        return True
-                                except Exception:
-                                    pass
-                            except Exception:
-                                pass
-                        else:
-                            if self.event_logger: self.event_logger.debug("IEC61850", "_wait_for_ctlnum: async fallback invoked but did not capture ctl")
-                    finally:
-                        try:
-                            iec61850.ControlObjectClient_destroy(client)
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-
-        # As a final last resort, attempt a direct ControlObjectClient_selectAsync call (safe, with exceptions suppressed)
-        try:
-            try:
-                client2 = iec61850.ControlObjectClient_create(object_ref, self.connection)
-            except Exception:
-                client2 = None
-            if client2:
-                try:
-                    import threading
-                    ev2 = threading.Event()
-                    captured2 = {'ctl': None}
-                    def _cb2(req_id, action_ptr, err_code, action_type, is_select):
-                        try:
-                            num = iec61850.ControlAction_getCtlNum(action_ptr)
-                            captured2['ctl'] = int(num) % 256
-                        except Exception:
-                            captured2['ctl'] = None
-                        finally:
-                            ev2.set()
-                    try:
-                        iec61850.ControlObjectClient_selectAsync(client2, None, _cb2, None)
-                        if ev2.wait(min(0.5, timeout_ms/1000.0)) and captured2['ctl'] is not None:
-                            ctx.ctl_num = captured2['ctl']
-                            try: delattr(self, '_last_control_error')
-                            except Exception: pass
-                            return True
-                    except Exception:
-                        pass
-                finally:
-                    try:
-                        iec61850.ControlObjectClient_destroy(client2)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-        # timed out: set a human-friendly control error for UI/diagnostics
-        self._last_control_error = "Could not determine IED-assigned ctlNum after SELECT"
+        # No further fallback. An earlier version issued an extra
+        # ControlObjectClient_select(WithValue)Async here and read the result
+        # with ControlAction_getCtlNum(). That was wrong on two counts:
+        #  * ControlAction_getCtlNum() is a libiec61850 *server* API. The client
+        #    handler's second argument is the user `parameter` pointer (NULL
+        #    here), so the call dereferenced NULL inside the native library.
+        #  * It sent an additional, unrequested SELECT to a live IED.
+        # Per IEC 61850-7-2 ctlNum is chosen by the client; ControlObjectClient
+        # manages it internally (libiec61850 client_control.c), so there is
+        # nothing to "capture" from the IED.
         return False
 
     def _fallback_select(self, signal: Signal, value: Any, object_ref: str) -> bool:
@@ -3472,26 +3365,53 @@ class IEC61850Adapter(BaseProtocol):
             self._last_control_error = f"Fallback operate exception: {e}"
             return False
 
+    # Functional constraints that a generic (non-control) write may target.
+    # Control objects (FC=CO) must go through the control service so the
+    # IED's ctlModel (direct / SBO, normal / enhanced security) is honoured.
+    _WRITABLE_FCS = ("SP", "SV", "CF", "DC", "SE", "BL", "RP", "BR", "GO", "LG")
+
+    def _resolve_write_fc(self, signal: Signal) -> Optional[int]:
+        """Map the signal's functional constraint to the libiec61850 enum.
+
+        Returns None when the FC is unknown or not writable. There is no
+        default: writing with a guessed FC either fails or (worse) hits a
+        different attribute namespace on the IED.
+        """
+        fc = (getattr(signal, "fc", "") or "").strip().upper()
+        if fc not in self._WRITABLE_FCS:
+            return None
+        return getattr(iec61850, f"IEC61850_FC_{fc}", None)
+
     def write_signal(self, signal: Signal, value: Any) -> bool:
-        """Generic write for non-control attributes."""
+        """Generic write for non-control attributes (uses the signal's own FC)."""
         if not self.connected: return False
         
-        # Check if it's actually a control and redirect
-        obj_ref = self._get_control_object_reference(signal.address)
-        # If it's a known control DA, use operate/select
-        if "ctlVal" in signal.address or "Oper" in signal.address:
-            return self.operate(signal, value)
+        # Control objects: route through the control service, which reads the
+        # ctlModel and performs SELECT before OPERATE when the IED requires it.
+        if "ctlVal" in signal.address or ".Oper" in signal.address or (getattr(signal, "fc", "") or "").upper() == "CO":
+            return self.send_command(signal, value)
+
+        fc_enum = self._resolve_write_fc(signal)
+        if fc_enum is None:
+            msg = (f"Write refused for {signal.address}: functional constraint "
+                   f"'{getattr(signal, 'fc', '')}' is missing or not writable")
+            logger.warning(msg)
+            if self.event_logger:
+                self.event_logger.warning("IEC61850", msg)
+            return False
 
         try:
             mms_value = self._create_mms_value(value, signal)
             if not mms_value: return False
             
-            # Use CF as default for writes (usually settings)
             with self._lock:
-                err = iec61850.IedConnection_writeObject(self.connection, signal.address, iec61850.IEC61850_FC_CF, mms_value)
+                err = iec61850.IedConnection_writeObject(self.connection, signal.address, fc_enum, mms_value)
                 iec61850.MmsValue_delete(mms_value)
+            if err != iec61850.IED_ERROR_OK and self.event_logger:
+                self.event_logger.error("IEC61850", f"Write {signal.address} [{signal.fc}] failed, IedClientError={err}")
             return err == iec61850.IED_ERROR_OK
-        except:
+        except Exception as e:
+            logger.error(f"Write {signal.address} failed: {e}")
             return False
 
     def _detect_vendor_pre_connect(self):

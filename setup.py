@@ -77,7 +77,7 @@ setup(
             # Optional: pyiec61850 (requires manual installation)
         ],
         'opc': [
-            'opcua>=1.0.0'
+            'opcua>=0.98.13'
         ],
     },
     

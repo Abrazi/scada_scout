@@ -1,3 +1,4 @@
+from src.protocols.modbus.compat import unit_kw
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QTableWidget, 
                                  QTableWidgetItem, QHeaderView, QSpinBox, QLabel, 
                                  QPushButton, QComboBox, QMessageBox)
@@ -108,13 +109,13 @@ class ModbusInspectorDialog(QDialog):
         # We need up to 4 registers for 64-bit types
         try:
             if fc == 1:
-                result = self.adapter.client.read_coils(addr, count=16, device_id=unit_id)
+                result = self.adapter.client.read_coils(addr, count=16, **unit_kw(self.adapter.client.read_coils, unit_id))
             elif fc == 2:
-                result = self.adapter.client.read_discrete_inputs(addr, count=16, device_id=unit_id)
+                result = self.adapter.client.read_discrete_inputs(addr, count=16, **unit_kw(self.adapter.client.read_discrete_inputs, unit_id))
             elif fc == 3:
-                result = self.adapter.client.read_holding_registers(addr, count=4, device_id=unit_id)
+                result = self.adapter.client.read_holding_registers(addr, count=4, **unit_kw(self.adapter.client.read_holding_registers, unit_id))
             else:
-                result = self.adapter.client.read_input_registers(addr, count=4, device_id=unit_id)
+                result = self.adapter.client.read_input_registers(addr, count=4, **unit_kw(self.adapter.client.read_input_registers, unit_id))
                 
             if result.isError():
                 if not self.timer.isActive():

@@ -667,8 +667,9 @@ class DeviceManagerCore(EventEmitter):
             from src.protocols.iec61850.server_adapter import IEC61850ServerAdapter
             return IEC61850ServerAdapter(config, event_logger=self.event_logger)
         elif config.device_type == DeviceType.IEC104_RTU:
-            from src.protocols.iec104.mock_client import IEC104MockClient
-            return IEC104MockClient(config)
+            # NOTE: simulation only - see IEC104Client docstring.
+            from src.protocols.iec104.client import IEC104Client
+            return IEC104Client(config)
         elif config.device_type == DeviceType.MODBUS_TCP:
             from src.protocols.modbus.adapter import ModbusTCPAdapter
             return ModbusTCPAdapter(config, event_logger=self.event_logger)

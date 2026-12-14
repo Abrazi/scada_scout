@@ -34,6 +34,10 @@ class PLCExecutionContext:
     first_scan: bool = True
     last_scan_time: float = 0.0
     scan_time_ms: float = 0.0
+    # Cycle-timing diagnostics (monotonic clock, absolute deadlines)
+    overruns: int = 0               # whole cycles skipped because a scan ran late
+    last_jitter_ms: float = 0.0     # wake-up lateness of the latest cycle
+    max_jitter_ms: float = 0.0
     
     # Variable storage
     variables: Dict[str, Any] = field(default_factory=dict)
@@ -250,6 +254,9 @@ class PLCRuntimeEngine:
                 'cycle_count': context.cycle_count,
                 'cycle_time_ms': context.cycle_time_ms,
                 'scan_time_ms': context.scan_time_ms,
+                'overruns': context.overruns,
+                'last_jitter_ms': context.last_jitter_ms,
+                'max_jitter_ms': context.max_jitter_ms,
                 'error': context.error,
                 'error_count': context.error_count
             }
@@ -275,18 +282,23 @@ class PLCRuntimeEngine:
         logger.info(f"PLC execution loop started: {context.program_name}")
         
         cycle_time_sec = context.cycle_time_ms / 1000.0
+        # Absolute deadlines on a monotonic clock: lateness of one wake-up does
+        # not accumulate into drift, and wall-clock adjustments (NTP, DST,
+        # manual changes) cannot stretch or shrink cycles as time.time() did.
+        t0 = time.perf_counter()
+        k = 0
         
         try:
             while not context.stop_event.is_set():
-                cycle_start = time.time()
+                cycle_start = time.perf_counter()
                 
                 try:
                     # Execute one scan cycle
                     self._execute_scan(context)
                     
                     # Update timing
-                    context.scan_time_ms = (time.time() - cycle_start) * 1000.0
-                    context.last_scan_time = time.time()
+                    context.scan_time_ms = (time.perf_counter() - cycle_start) * 1000.0
+                    context.last_scan_time = time.time()  # wall clock, for display only
                     context.cycle_count += 1
                     
                     # Clear first scan flag
@@ -302,18 +314,42 @@ class PLCRuntimeEngine:
                     if context.error_count > 10:
                         logger.error(f"Too many errors, stopping program: {context.program_name}")
                         break
-                    
-                # Sleep for remainder of cycle time
-                elapsed = time.time() - cycle_start
-                sleep_time = max(0, cycle_time_sec - elapsed)
                 
-                if sleep_time > 0:
-                    context.stop_event.wait(sleep_time)
+                # Next absolute deadline; skip (and count) slots already missed
+                k += 1
+                deadline = t0 + k * cycle_time_sec
+                now = time.perf_counter()
+                if now > deadline + cycle_time_sec:
+                    missed = int((now - deadline) // cycle_time_sec)
+                    k += missed
+                    context.overruns += missed
+                    deadline = t0 + k * cycle_time_sec
+                
+                self._sleep_until(deadline, context.stop_event)
+                late_ms = max(0.0, (time.perf_counter() - deadline) * 1000.0)
+                context.last_jitter_ms = late_ms
+                if late_ms > context.max_jitter_ms:
+                    context.max_jitter_ms = late_ms
                     
         finally:
             context.running = False
             logger.info(f"PLC execution loop stopped: {context.program_name}")
             
+    @staticmethod
+    def _sleep_until(deadline: float, stop_event: threading.Event, slice_s: float = 0.05):
+        """Sleep until `deadline` (perf_counter seconds) but stay responsive to stop.
+
+        Uses time.sleep rather than Event.wait: since Python 3.11, time.sleep
+        on Windows uses a high-resolution waitable timer, whereas Event.wait
+        timeouts can be quantised to the system timer tick (15.6 ms by
+        default), which would make a 10 ms cycle unachievable.
+        """
+        while not stop_event.is_set():
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, slice_s))
+
     def _execute_scan(self, context: PLCExecutionContext):
         """
         Execute one scan cycle of the PLC program.

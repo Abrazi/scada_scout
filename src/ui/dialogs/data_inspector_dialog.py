@@ -1,3 +1,4 @@
+from src.protocols.modbus.compat import unit_kw
 import struct
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QTableWidget, 
                                 QTableWidgetItem, QLabel, QPushButton, QHeaderView, 
@@ -211,9 +212,9 @@ class DataInspectorDialog(QDialog):
             if client is not None and getattr(protocol, "connected", True):
                 result = None
                 if read_fc == 4:
-                    result = client.read_input_registers(read_start, count=read_count, device_id=unit_id)
+                    result = client.read_input_registers(read_start, count=read_count, **unit_kw(client.read_input_registers, unit_id))
                 else:
-                    result = client.read_holding_registers(read_start, count=read_count, device_id=unit_id)
+                    result = client.read_holding_registers(read_start, count=read_count, **unit_kw(client.read_holding_registers, unit_id))
                 if result is not None and not result.isError():
                     regs = result.registers
                 else:
