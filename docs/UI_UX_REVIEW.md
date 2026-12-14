@@ -2,6 +2,19 @@
 
 Status: PRELIMINARY, review round 1. Base: `feature/native-core-protocol-audit` (PR 2).
 
+## Update (14 Dec, after merging `new` ab60268)
+
+Majid's own UI cleanup on `new` (UiMetrics-based stylesheet, palette, theme glyph
+icons, FlowLayout, window_fit) overlapped with U4, U5, U6, U10, U11 and U12.
+On merge his implementation was kept for styling, sizing, theme switching,
+checkbox/arrow glyphs and the Event Log layout. This PR's
+own SVG icons and the ThemeManager.set_overrides() mechanism were dropped.
+This PR still adds: U1 (panels visible on a fresh start), U2 (Run/Stop removed,
+Import SCD added, glyph icons for New/Open/Save/Add/Import), U3 (Online/Offline
+status text), U7 (initial dock sizing), U8 (Live Data empty state and column menu)
+and U13. The Event Log packet-capture fold (part of U9) was not kept. His
+FlowLayout now wraps those controls instead.
+
 ## Method
 
 The app was run headless in a cloud Linux container (PySide6 6.12, Qt `offscreen`

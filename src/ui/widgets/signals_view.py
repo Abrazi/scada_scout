@@ -155,21 +155,17 @@ class SignalsViewWidget(QWidget):
         # Toolbar
         toolbar = QHBoxLayout()
         self.btn_refresh = QPushButton("Refresh All")
-        self.btn_refresh.setProperty("class", "primary")
-        self.btn_refresh.setToolTip("Read every signal in the Live Data table now")
         self.btn_refresh.clicked.connect(self._on_refresh_clicked)
         toolbar.addWidget(self.btn_refresh)
         
         # Refresh only selected node
         self.btn_refresh_selected = QPushButton("Refresh Selected")
-        self.btn_refresh_selected.setToolTip("Read only the signals of the node last added to Live Data")
         self.btn_refresh_selected.clicked.connect(self._on_refresh_selected_clicked)
         self.btn_refresh_selected.setEnabled(False)
         toolbar.addWidget(self.btn_refresh_selected)
 
         # Clear Live Data
         self.btn_clear = QPushButton("Clear Live Data")
-        self.btn_clear.setToolTip("Remove all signals from the Live Data table (does not affect the devices)")
         self.btn_clear.clicked.connect(self._on_clear_clicked)
         toolbar.addWidget(self.btn_clear)
         
@@ -185,12 +181,12 @@ class SignalsViewWidget(QWidget):
         self.cmb_filter_col = QComboBox()
         # Populate columns from model
         self.cmb_filter_col.addItems(SignalTableModel.COLUMNS)
-        self.cmb_filter_col.setMinimumWidth(130)
-        self.cmb_filter_col.setToolTip("Column to filter on")
+        self.cmb_filter_col.setMinimumWidth(140)
         toolbar.addWidget(QLabel("Filter:"))
         self.txt_filter = QLineEdit()
         self.txt_filter.setPlaceholderText("Filter live data...")
-        self.txt_filter.setMinimumWidth(180)
+        self.txt_filter.setMinimumWidth(160)
+        self.txt_filter.setMaximumWidth(320)
         self.txt_filter.setClearButtonEnabled(True)
         toolbar.addWidget(self.cmb_filter_col)
         toolbar.addWidget(self.txt_filter)

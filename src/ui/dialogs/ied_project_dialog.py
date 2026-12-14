@@ -93,7 +93,8 @@ class IEDProjectDialog(QDialog):
         self.worker = None
         
         self.setWindowTitle("IED Project Manager")
-        self.setMinimumSize(800, 600)
+        self.resize(900, 640)
+        self.setMinimumSize(640, 480)
         
         self._setup_ui()
         

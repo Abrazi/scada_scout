@@ -203,7 +203,7 @@ class ControlDialog(QDialog):
         
         # smaller refresh button (consistent with other compact refresh buttons)
         self.btn_refresh = QPushButton("Refresh")
-        self.btn_refresh.setFixedWidth(80)
+        self.btn_refresh.setMinimumWidth(80)
         self.btn_refresh.setToolTip("Refresh current status (shows Hex / Decimal / Enum)")
         self.btn_refresh.clicked.connect(self._load_current_value)
         val_row.addWidget(self.btn_refresh)

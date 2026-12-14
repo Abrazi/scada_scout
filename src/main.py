@@ -1,6 +1,14 @@
 import sys
 import os
 
+# Windows consoles often use cp1252; a print() containing e.g. "✓" would raise
+# UnicodeEncodeError inside protocol callbacks. Replace unencodable characters instead.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="backslashreplace")
+    except Exception:
+        pass
+
 # Suppress Qt platform plugin warnings about mouse grabbing (harmless on Linux)
 os.environ.setdefault('QT_LOGGING_RULES', '*.debug=false;qt.qpa.*=false')
 

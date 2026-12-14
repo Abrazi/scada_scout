@@ -293,7 +293,13 @@ class IEC61850Adapter(BaseProtocol):
             val = 0
             for i in range(size):
                 if iec61850.MmsValue_getBitStringBit(mms_val, i):
-                    val |= (1 << i)
+                    if size == 2:
+                        # 2-bit coded enums (Dbpos for Pos.stVal, Tcmd) number bit 0 as
+                        # the MSB: "01" = 1 = off/open, "10" = 2 = on/closed, as in
+                        # libiec61850 Dbpos_fromMmsValue. LSB-first showed them swapped.
+                        val |= (1 << (size - 1 - i))
+                    else:
+                        val |= (1 << i)
             return f"0x{val:X} ({size}b)", SignalType.BINARY, ""
             
         elif val_type == iec61850.MMS_UTC_TIME:
@@ -1024,7 +1030,7 @@ class IEC61850Adapter(BaseProtocol):
             if state != iec61850.IED_STATE_CONNECTED:
                 # WINDOWS FIX: On Windows, connection state may temporarily show disconnected after control operations
                 # Try to recover by checking state multiple times
-                import time
+                pass  # uses module-level time (a local import made it unbound)
                 recovered = False
                 for attempt in range(3):
                     time.sleep(0.1)  # Wait 100ms between attempts
@@ -1398,7 +1404,11 @@ class IEC61850Adapter(BaseProtocol):
                         res = iec61850.IedConnection_readBitStringValue(self.connection, address, fc)
                         val, success = extract_val(res) # BitString might be special object, skip type check for now
                         if success:
-                            signal.value = val # This might need further parsing if it's a raw bitstring
+                            # libiec61850 returns bit 0 as the LSB; 2-bit Dbpos stVal is
+                            # MSB-first ("10" = 2 = closed), so swap the two bits.
+                            if isinstance(val, int) and 0 <= val <= 3 and address.endswith("stVal"):
+                                val = ((val & 1) << 1) | ((val >> 1) & 1)
+                            signal.value = val
                             signal.signal_type = SignalType.BINARY # Or DOUBLE_BINARY
                             signal.quality = SignalQuality.GOOD
                             signal.timestamp = datetime.now()
@@ -1821,13 +1831,10 @@ class IEC61850Adapter(BaseProtocol):
                 # CRITICAL FIX: ControlObjectClient_selectWithValue expects just the ctlVal (boolean),
                 # NOT the entire SBOw structure. The library builds the structure internally using
                 # the settings we configured (originator, interlockCheck, synchroCheck, testMode, ctlNum).
-                # CSWI.Pos uses inverted logic: True=Open, False=Close (opposite of standard SPC)
+                # ctlVal is sent as-is: TRUE = on/close, FALSE = off/open (IEC 61850-7-3 DPC).
+                # Do not invert for CSWI.Pos - that sent the opposite command to the breaker.
                 actual_value = value
-                if "CSWI" in object_ref and "Pos" in object_ref:
-                    actual_value = not value  # Invert for CSWI.Pos
-                    if self.event_logger:
-                        self.event_logger.debug("IEC61850", f"CSWI.Pos: Inverted {value} → {actual_value}")
-                
+
                 mms_val = iec61850.MmsValue_newBoolean(bool(actual_value))
                 if mms_val:
                     try:
@@ -1962,10 +1969,7 @@ class IEC61850Adapter(BaseProtocol):
                     if ctx.ctl_model.is_sbo and not skip_origin_sync:
                         try:
                             oper_ctlval_path = f"{object_ref}.Oper.ctlVal"
-                            # CSWI.Pos uses inverted logic
-                            write_val = value
-                            if "CSWI" in object_ref and "Pos" in object_ref:
-                                write_val = not value
+                            write_val = value  # same (non-inverted) ctlVal as the select
                             err = iec61850.IedConnection_writeBooleanValue(self.connection, oper_ctlval_path, iec61850.IEC61850_FC_CO, bool(write_val))
                             if err == iec61850.IED_ERROR_OK:
                                 if self.event_logger: self.event_logger.debug("IEC61850", f"Wrote Oper.ctlVal={bool(write_val)} to prevent deselect")
@@ -2303,12 +2307,8 @@ class IEC61850Adapter(BaseProtocol):
             # CRITICAL FIX: ControlObjectClient_operate expects just the ctlVal (boolean),
             # NOT a complex structure. The library builds the structure internally using
             # the settings we configured (originator, interlockCheck, synchroCheck, testMode, ctlNum).
-            # CSWI.Pos uses inverted logic: True=Open, False=Close (opposite of standard SPC)
+            # ctlVal is sent as-is: TRUE = on/close, FALSE = off/open (IEC 61850-7-3 DPC).
             actual_value = value
-            if "CSWI" in object_ref and "Pos" in object_ref:
-                actual_value = not value  # Invert for CSWI.Pos
-                if self.event_logger:
-                    self.event_logger.debug("IEC61850", f"CSWI.Pos: Inverted {value} → {actual_value}")
             
             mms_val = iec61850.MmsValue_newBoolean(bool(actual_value))
             if not mms_val: 
@@ -2319,7 +2319,7 @@ class IEC61850Adapter(BaseProtocol):
             # Add delay to ensure IED is ready for OPERATE
             # Some IEDs require time between SELECT and OPERATE phases
             # First operation may need extra time for IED initialization
-            import time
+            pass  # uses module-level time (a local import made it unbound)
             if ctx and not hasattr(ctx, '_first_operate_done'):
                 time.sleep(0.3)  # 300ms delay for first operation
                 if self.event_logger:
@@ -2332,7 +2332,7 @@ class IEC61850Adapter(BaseProtocol):
                     self.event_logger.info("IEC61850", f"→ Sending OPERATE to IED (ctlVal={bool(actual_value)})")
                 
                 # Some IEDs require timestamp for OPERATE - use current time in milliseconds
-                import time
+                pass  # uses module-level time (a local import made it unbound)
                 timestamp = int(time.time() * 1000)  # Current time in ms since epoch
                 success = iec61850.ControlObjectClient_operate(control_client, mms_val, timestamp)
                 
@@ -2635,7 +2635,36 @@ class IEC61850Adapter(BaseProtocol):
         
         # Get control context
         ctx = self.controls.get(object_ref)
-        
+
+        # Method 0: cancel with the ControlObjectClient that performed the SELECT.
+        # It carries the selected ctlVal/ctlNum/originator; a fresh client sends a
+        # Cancel the IED does not match to the selection, leaving the object
+        # selected so the next SELECT is refused until sboTimeout expires.
+        stored_client = getattr(ctx, "control_client", None) if ctx else None
+        if stored_client:
+            try:
+                with self._lock:
+                    success = iec61850.ControlObjectClient_cancel(stored_client)
+                    err = 0 if success else iec61850.ControlObjectClient_getLastError(stored_client)
+            except Exception as e:
+                success, err = False, -1
+                logger.warning(f"Cancel with stored SELECT client failed: {e}")
+            finally:
+                try:
+                    with self._lock:
+                        iec61850.ControlObjectClient_destroy(stored_client)
+                except Exception:
+                    pass
+                ctx.control_client = None
+                ctx.client_created_at = None
+            if success or err == 9:  # 9 = CONTROL_MUST_BE_SELECTED: nothing left to cancel
+                ctx.state = ControlState.IDLE
+                if self.event_logger:
+                    self.event_logger.transaction("IEC61850", "← CANCEL SUCCESS")
+                return True
+            if self.event_logger:
+                self.event_logger.warning("IEC61850", f"Cancel with SELECT client failed (err={err}); retrying with a new client")
+
         try:
             # Method 1: Use ControlObjectClient_cancel (standard approach)
             client = None

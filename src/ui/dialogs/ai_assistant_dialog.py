@@ -90,7 +90,8 @@ class AIAssistantDialog(QDialog):
         self.worker_thread = None
         
         self.setWindowTitle("AI Assistant - Industrial Protocol Analysis")
-        self.setMinimumSize(1000, 700)
+        self.resize(1000, 700)
+        self.setMinimumSize(760, 520)
         
         self._init_ui()
         self._create_api_client()  # Create client from saved settings
@@ -268,7 +269,8 @@ class AIAssistantDialog(QDialog):
         # Show in a dialog
         preview_dialog = QDialog(self)
         preview_dialog.setWindowTitle("Context Preview")
-        preview_dialog.setMinimumSize(800, 600)
+        preview_dialog.resize(800, 600)
+        preview_dialog.setMinimumSize(560, 400)
         
         layout = QVBoxLayout()
         

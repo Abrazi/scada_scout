@@ -58,16 +58,3 @@ def test_device_status_is_text_not_colour_only(app):
     assert "Offline" in item.text()
     _apply_status(item, True)
     assert "Online" in item.text()
-
-
-def test_theme_toggle_keeps_settings_overrides(app):
-    from src.ui.theme_manager import get_theme_manager
-    tm = get_theme_manager()
-    tm.apply_to_application(app)
-    tm.set_overrides("QPushButton { min-height: 99px; }")
-    try:
-        tm.toggle_theme()
-        assert "min-height: 99px" in app.styleSheet()
-        tm.toggle_theme()
-    finally:
-        tm.set_overrides("")
