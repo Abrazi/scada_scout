@@ -2019,7 +2019,6 @@ class IEC61850Adapter(BaseProtocol):
                     skip_ctlnum_read = getattr(self, '_skip_ctlnum_read', False)
                     
                     if not skip_ctlnum_read:
-                        import time
                         time.sleep(0.05) # Give IED 50ms to update SBOw
                         try:
                              # Some IEDs expose the assigned ctlNum in the DO. Use FC=ST.
