@@ -711,12 +711,12 @@ class IEC61850ServerAdapter(BaseProtocol):
                 return s.decode('utf-8')
             return s
         elif vtype == lib.MMS_BIT_STRING:
-            if hasattr(lib, "MmsValue_getBitStringAsInteger"):
-                return lib.MmsValue_getBitStringAsInteger(mms_val)
             size = lib.MmsValue_getBitStringSize(mms_val)
             val = 0
             for i in range(size):
-                if lib.MmsValue_getBitStringBit(mms_val, i): val |= (1 << i)
+                if lib.MmsValue_getBitStringBit(mms_val, i):
+                    # 2-bit coded enums (Dbpos/Tcmd) are MSB-first: "10" = 2 = on/closed
+                    val |= (1 << (size - 1 - i)) if size == 2 else (1 << i)
             return val
         return f"[MmsType {vtype}]"
 
@@ -1161,6 +1161,12 @@ class IEC61850ServerAdapter(BaseProtocol):
                 da_name = parts[-1]
                 do_path = parts[:-1]
 
+                # Control DOs created via CDC/manual DPC already contain their full
+                # structure (SBOw/Oper/Cancel/origin...). Signals such as
+                # "Pos.SBOw.ctlVal" must not re-create those structs as duplicates.
+                if (addr_ld_norm, ln_name, do_path[0]) in self._cdc_control_dos:
+                    continue
+
                 parent = ctypes.cast(lnode, ctypes.POINTER(lib.ModelNode))
                 current_path = []
                 for i, do_name in enumerate(do_path):
@@ -1384,11 +1390,38 @@ class IEC61850ServerAdapter(BaseProtocol):
                                     if hasattr(lib, "CDC_DPC_create"):
                                         print(f"[CTRL_CREATE] Using CDC_DPC_create for {key}", flush=True)
                                         try:
+                                            # CDC_DPC_create(name, parent, options, controlOptions):
+                                            # "options" are CDC_OPTION_* flags (passing the ctlModel
+                                            # here added a stray "d"); "controlOptions" carry the
+                                            # control model plus optional control attributes.
+                                            cdc_ctl_options = ctl_model_val | (
+                                                lib.CDC_CTL_OPTION_ORIGIN
+                                                | lib.CDC_CTL_OPTION_CTL_NUM
+                                                | lib.CDC_CTL_OPTION_OP_RCVD
+                                                | lib.CDC_CTL_OPTION_OP_OK
+                                                | lib.CDC_CTL_OPTION_T_OP_OK
+                                                | lib.CDC_CTL_OPTION_OPER_TIMEOUT
+                                            )
+                                            if ctl_model_val in (
+                                                lib.CDC_CTL_MODEL_SBO_NORMAL,
+                                                lib.CDC_CTL_MODEL_SBO_ENHANCED,
+                                                lib.CDC_CTL_MODEL_DIRECT_ENHANCED,
+                                            ):
+                                                # Without HAS_CANCEL there is no Pos.Cancel, so a
+                                                # client cannot abort a selection.
+                                                cdc_ctl_options |= lib.CDC_CTL_MODEL_HAS_CANCEL
+                                            if ctl_model_val in (
+                                                lib.CDC_CTL_MODEL_SBO_NORMAL,
+                                                lib.CDC_CTL_MODEL_SBO_ENHANCED,
+                                            ):
+                                                cdc_ctl_options |= (
+                                                    lib.CDC_CTL_OPTION_ST_SELD | lib.CDC_CTL_OPTION_SBO_TIMEOUT
+                                                )
                                             new_do = lib.CDC_DPC_create(
                                                 do_name.encode("utf-8"),
                                                 parent,
-                                                ctl_model_val,
-                                                control_options,
+                                                0,
+                                                cdc_ctl_options,
                                             )
                                             if new_do:
                                                 self._cdc_control_dos.add(key)
@@ -2196,8 +2229,8 @@ class IEC61850ServerAdapter(BaseProtocol):
                             is_close = bool(lib.MmsValue_toInt32(value))
                         elif cmd_val_type == lib.MMS_BIT_STRING:
                             # Usually 2-bit for Pos: 01=Off(Open), 10=On(Close)
-                            if hasattr(lib, "MmsValue_getBitStringAsInteger"):
-                                bit_val = lib.MmsValue_getBitStringAsInteger(value)
+                            if hasattr(lib, "MmsValue_getBitStringAsIntegerBigEndian"):
+                                bit_val = lib.MmsValue_getBitStringAsIntegerBigEndian(value)
                                 if bit_val == 2: is_close = True  # 10=on
                                 elif bit_val == 1: is_close = False # 01=off
                         

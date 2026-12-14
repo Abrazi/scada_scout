@@ -1,4 +1,35 @@
 {
-    "devices": [],
+    "devices": [
+        {
+            "name": "IED_172_22_96_1",
+            "ip_address": "172.22.96.1",
+            "port": 102,
+            "folder": "",
+            "description": "",
+            "device_type": "IEC 61850 IED",
+            "device_role": "Client",
+            "enabled": true,
+            "scd_file_path": null,
+            "use_scd_discovery": true,
+            "protocol_params": {},
+            "polling_enabled": true,
+            "poll_interval": 1.0,
+            "modbus_unit_id": 1,
+            "modbus_timeout": 3.0,
+            "modbus_register_maps": [],
+            "modbus_slave_mappings": [],
+            "modbus_slave_blocks": [],
+            "plc_extension": null,
+            "rtu_transport": "serial",
+            "rtu_slave_address": 1,
+            "serial_port": "",
+            "serial_baudrate": 9600,
+            "serial_bytesize": 8,
+            "serial_parity": "N",
+            "serial_stopbits": 1.0,
+            "serial_timeout": 1.0,
+            "rtu_simulator_config": null
+        }
+    ],
     "folders": {}
 }
