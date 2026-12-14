@@ -3012,7 +3012,9 @@ class IEC61850Adapter(BaseProtocol):
         - Accepts optional `params` overrides (originator_id, originator_cat).
         - Falls back to ctx attributes, then to defaults.
         - origin_cat must be between 1 and 7; default 3 (Remote)
-        - origin_id default is "IEDScout"; treat "ScadaScout" as placeholder
+        - origin_id default is "SCADAScout" (orIdent is free text, OCTET STRING64,
+          per IEC 61850-7-2; it identifies this client in the IED event log);
+          the legacy placeholder "ScadaScout" is mapped to it
         """
         params = params or {}
         default_cat = 3
@@ -3057,13 +3059,15 @@ class IEC61850Adapter(BaseProtocol):
         return num % 256
 
     def _wait_for_ctlnum(self, ctx, object_ref: str, timeout_ms: int = 600) -> bool:
-        """Wait up to timeout_ms for the IED-assigned ctlNum to become available.
+        """Try to read back the ctlNum last written to the control object.
 
-        Strategy (in order):
-        - poll `{sbo_ref}.ctlNum` if ctx.sbo_reference available
+        Note: ctlNum is set by the *client* (IEC 61850-7-2); the IED does not
+        assign it. Some servers allow reading SBOw/Oper (FC=CO) and return the
+        last value written, which lets a manual fallback stay in sequence.
+        Strategy (in order), read-only:
+        - poll `{sbo_ref}.ctlNum` (FC=CO) if ctx.sbo_reference available
+        - read the SBO structure and take element[3] (assumes no operTm)
         - poll `{object_ref}.ctlNum`
-        - try reading full SBO structure and extract element[3]
-        - if native async select callback is available, invoke it once and wait briefly
 
         Returns True and updates ctx.ctl_num when a non-None ctlNum is found. Returns False on timeout.
         """
@@ -3077,14 +3081,14 @@ class IEC61850Adapter(BaseProtocol):
             sbo = getattr(ctx, 'sbo_reference', None)
             if sbo:
                 try:
-                    v, e = iec61850.IedConnection_readInt32Value(self.connection, f"{sbo}.ctlNum", iec61850.IEC61850_FC_ST)
+                    v, e = iec61850.IedConnection_readInt32Value(self.connection, f"{sbo}.ctlNum", iec61850.IEC61850_FC_CO)
                     if e == iec61850.IED_ERROR_OK and v is not None:
                         return int(v) % 256
                 except Exception:
                     pass
                 # try reading full structure
                 try:
-                    m = iec61850.IedConnection_readObject(self.connection, f"{sbo}", iec61850.IEC61850_FC_ST)
+                    m = iec61850.IedConnection_readObject(self.connection, f"{sbo}", iec61850.IEC61850_FC_CO)
                     if m:
                         try:
                             elem = iec61850.MmsValue_getElement(m, 3)
@@ -3122,130 +3126,16 @@ class IEC61850Adapter(BaseProtocol):
                 return True
             time.sleep(0.08)
 
-        # last-resort: try async ControlObjectClient_selectAsync to capture ControlAction ctlNum
-        try:
-            if self.event_logger: self.event_logger.debug("IEC61850", "_wait_for_ctlnum: entering async fallback")
-            has_sv = hasattr(iec61850, 'ControlObjectClient_selectWithValueAsync')
-            has_sa = hasattr(iec61850, 'ControlObjectClient_selectAsync')
-            if has_sv or has_sa:
-                # create a temporary client and call async select to get callback
-                try:
-                    client = iec61850.ControlObjectClient_create(object_ref, self.connection)
-                except Exception as e:
-                    client = None
-                if client:
-                    import threading
-                    ev = threading.Event()
-                    captured = {'ctl': None}
-
-                    def _cb(req_id, action_ptr, err_code, action_type, is_select):
-                        try:
-                            num = iec61850.ControlAction_getCtlNum(action_ptr)
-                            captured['ctl'] = int(num) % 256
-                        except Exception:
-                            captured['ctl'] = None
-                        finally:
-                            ev.set()
-
-                    try:
-                        # prefer selectWithValueAsync when available
-                        invoked = False
-                        invoked_withvalue = False
-                        invoked_select_async = False
-                        if hasattr(iec61850, 'ControlObjectClient_selectWithValueAsync'):
-                            try:
-                                if self.event_logger: self.event_logger.debug("IEC61850", "Invoking ControlObjectClient_selectWithValueAsync for async ctlNum capture")
-                                iec61850.ControlObjectClient_selectWithValueAsync(client, None, None, _cb, None)
-                                invoked = True
-                                invoked_withvalue = True
-                            except Exception:
-                                invoked = False
-                                invoked_withvalue = False
-                        if (not invoked) and hasattr(iec61850, 'ControlObjectClient_selectAsync'):
-                            try:
-                                if self.event_logger: self.event_logger.debug("IEC61850", "Invoking ControlObjectClient_selectAsync for async ctlNum capture")
-                            except Exception:
-                                invoked = False
-                                invoked_select_async = False
-
-                        # Wait briefly for a callback. If selectWithValueAsync was called but did not produce a callback, try selectAsync as a secondary attempt.
-                        if invoked and ev.wait(min(0.5, timeout_ms/1000.0)) and captured['ctl'] is not None:
-                            ctx.ctl_num = captured['ctl']
-                            try: delattr(self, '_last_control_error')
-                            except Exception: pass
-                            if self.event_logger: self.event_logger.debug("IEC61850", f"_wait_for_ctlnum: captured ctlNum={ctx.ctl_num} via async fallback")
-                            return True
-                        # if we called selectWithValueAsync and no callback was received, and selectAsync exists, try it now
-                        elif invoked_withvalue and hasattr(iec61850, 'ControlObjectClient_selectAsync') and (not invoked_select_async):
-                            try:
-                                if self.event_logger: self.event_logger.debug("IEC61850", "Invoked selectWithValueAsync but no callback - falling back to ControlObjectClient_selectAsync")
-                                # reset event & captured and try selectAsync
-                                try:
-                                    ev.clear()
-                                except Exception:
-                                    pass
-                                captured['ctl'] = None
-                                try:
-                                    iec61850.ControlObjectClient_selectAsync(client, None, _cb, None)
-                                    # wait a little longer
-                                    if ev.wait(min(0.5, timeout_ms/1000.0)) and captured['ctl'] is not None:
-                                        ctx.ctl_num = captured['ctl']
-                                        try: delattr(self, '_last_control_error')
-                                        except Exception: pass
-                                        if self.event_logger: self.event_logger.debug("IEC61850", f"_wait_for_ctlnum: captured ctlNum={ctx.ctl_num} via async select fallback")
-                                        return True
-                                except Exception:
-                                    pass
-                            except Exception:
-                                pass
-                        else:
-                            if self.event_logger: self.event_logger.debug("IEC61850", "_wait_for_ctlnum: async fallback invoked but did not capture ctl")
-                    finally:
-                        try:
-                            iec61850.ControlObjectClient_destroy(client)
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-
-        # As a final last resort, attempt a direct ControlObjectClient_selectAsync call (safe, with exceptions suppressed)
-        try:
-            try:
-                client2 = iec61850.ControlObjectClient_create(object_ref, self.connection)
-            except Exception:
-                client2 = None
-            if client2:
-                try:
-                    import threading
-                    ev2 = threading.Event()
-                    captured2 = {'ctl': None}
-                    def _cb2(req_id, action_ptr, err_code, action_type, is_select):
-                        try:
-                            num = iec61850.ControlAction_getCtlNum(action_ptr)
-                            captured2['ctl'] = int(num) % 256
-                        except Exception:
-                            captured2['ctl'] = None
-                        finally:
-                            ev2.set()
-                    try:
-                        iec61850.ControlObjectClient_selectAsync(client2, None, _cb2, None)
-                        if ev2.wait(min(0.5, timeout_ms/1000.0)) and captured2['ctl'] is not None:
-                            ctx.ctl_num = captured2['ctl']
-                            try: delattr(self, '_last_control_error')
-                            except Exception: pass
-                            return True
-                    except Exception:
-                        pass
-                finally:
-                    try:
-                        iec61850.ControlObjectClient_destroy(client2)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-        # timed out: set a human-friendly control error for UI/diagnostics
-        self._last_control_error = "Could not determine IED-assigned ctlNum after SELECT"
+        # No further fallback. An earlier version issued an extra
+        # ControlObjectClient_select(WithValue)Async here and read the result
+        # with ControlAction_getCtlNum(). That was wrong on two counts:
+        #  * ControlAction_getCtlNum() is a libiec61850 *server* API. The client
+        #    handler's second argument is the user `parameter` pointer (NULL
+        #    here), so the call dereferenced NULL inside the native library.
+        #  * It sent an additional, unrequested SELECT to a live IED.
+        # Per IEC 61850-7-2 ctlNum is chosen by the client; ControlObjectClient
+        # manages it internally (libiec61850 client_control.c), so there is
+        # nothing to "capture" from the IED.
         return False
 
     def _fallback_select(self, signal: Signal, value: Any, object_ref: str) -> bool:

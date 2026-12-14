@@ -10,7 +10,7 @@ class DummyCtx:
 def test_compute_originator_info_defaults_when_ctx_none():
     ad = adapter.IEC61850Adapter.__new__(adapter.IEC61850Adapter)
     ident, cat = ad._compute_originator_info(None)
-    assert ident == "SCADA"
+    assert ident == "SCADAScout"
     assert cat == 3
 
 
@@ -34,5 +34,5 @@ def test_compute_originator_info_normalizes_placeholder_ident():
     ad = adapter.IEC61850Adapter.__new__(adapter.IEC61850Adapter)
     ctx = DummyCtx(cat=2, ident="ScadaScout")
     ident, cat = ad._compute_originator_info(ctx)
-    assert ident == "SCADA"
+    assert ident == "SCADAScout"
     assert cat == 2
