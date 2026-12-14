@@ -53,8 +53,11 @@ def test_scdimport_worker_defer_does_not_block_and_populates_later(tmp_path):
     worker.run()
     elapsed = time.perf_counter() - t0
 
-    # Should return quickly (did not block on expansion)
-    assert elapsed < 0.05
+    # Should return quickly (did not block on expansion). The bound allows for
+    # a cold, shared CI runner: 50 ms failed on GitHub's Windows runner at
+    # ~180 ms (first-call imports and devices.json write), while a blocking
+    # full expansion of a real SCD takes seconds.
+    assert elapsed < 1.0
 
     dev = dm.get_device('IED1')
     assert dev is not None

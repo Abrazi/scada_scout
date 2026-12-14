@@ -61,14 +61,22 @@ class OPCMirror:
         log.info("OPC mirror started on %s", endpoint)
 
     def stop(self):
+        # Each step is independent: a device manager without off() (the Qt
+        # DeviceManager) must not leave the OPC UA server and its non-daemon
+        # thread running, which kept the process alive after exit.
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=1.0)
         try:
-            self._running = False
-            if self._thread:
-                self._thread.join(timeout=1.0)
-            self.dm.off('signal_updated', self._on_signal_updated)
+            off = getattr(self.dm, 'off', None)
+            if callable(off):
+                off('signal_updated', self._on_signal_updated)
+        except Exception:
+            log.exception("Error detaching OPC mirror from device manager")
+        try:
             self._server.stop()
         except Exception:
-            log.exception("Error stopping OPC mirror")
+            log.exception("Error stopping OPC mirror server")
 
     def _mirror_device_tree(self, device_name: str, node):
         # create variables for each signal under a dotted path

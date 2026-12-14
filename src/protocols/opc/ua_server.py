@@ -22,14 +22,27 @@ except Exception:  # pragma: no cover - optional dependency
 
 
 class UAServer(OPCServerInterface):
+    NAMESPACE_URI = "urn:scadascout:opcua"
+
     def __init__(self) -> None:
         if Server is None:
             raise RuntimeError("python-opcua not installed. Install with: pip install opcua")
         self._server = Server()
         self._objects = None
+        self._ns: Optional[int] = None
+        self._folders: Dict[str, Any] = {}
         self._variables: Dict[str, Any] = {}
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._started = False
+
+    def _ensure_address_space(self) -> None:
+        """The address space exists before start(), so variables can be created
+        first and are served as soon as the server starts."""
+        if self._objects is None:
+            self._objects = self._server.get_objects_node()
+        if self._ns is None:
+            self._ns = self._server.register_namespace(self.NAMESPACE_URI)
 
     def start(self, endpoint: str = "opc.tcp://0.0.0.0:4840", **kwargs) -> None:
         # configure endpoints and server name
@@ -42,32 +55,44 @@ class UAServer(OPCServerInterface):
             self._server.load_certificate(kwargs["certificate"])
             self._server.load_private_key(kwargs["private_key"])
 
-        self._objects = self._server.get_objects_node()
+        self._ensure_address_space()
 
-        # run in background thread so caller isn't blocked by default
-        def _run():
-            try:
-                self._server.start()
-                log.info("OPC UA server started on %s", endpoint)
-                self._stop_event.wait()
-            finally:
-                try:
-                    self._server.stop()
-                except Exception:
-                    log.exception("error stopping opcua server")
-
-        self._thread = threading.Thread(target=_run, daemon=True)
-        self._thread.start()
+        # python-opcua's Server.start() binds the socket and serves from its own
+        # thread, so start it here: when start() returns, clients can connect.
+        # (Starting it from a background thread let clients race the bind.)
+        self._server.start()
+        self._started = True
+        log.info("OPC UA server started on %s", endpoint)
 
     def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-        self._thread = None
-        self._stop_event.clear()
+        if not self._started:
+            return
+        try:
+            self._server.stop()
+        except Exception:
+            log.exception("error stopping opcua server")
+        self._started = False
+
+    def _folder_for(self, folder_path: str) -> Any:
+        """Return (creating if needed) the folder object for a dotted prefix."""
+        if not folder_path:
+            return self._objects
+        node = self._folders.get(folder_path)
+        if node is not None:
+            return node
+        parent_path, _, name = folder_path.rpartition(".")
+        parent = self._folder_for(parent_path)
+        from opcua import ua
+        node = parent.add_object(ua.NodeId(folder_path, self._ns), ua.QualifiedName(name, self._ns))
+        self._folders[folder_path] = node
+        return node
 
     def create_variable(self, path: str, value: Any, data_type: Optional[str] = None, on_write: Optional[callable] = None) -> Any:
         """Create or update a variable given a dotted path: e.g. "Device1.Temperature".
+
+        The variable gets the string NodeId ``ns=<idx>;s=<dotted path>`` in this
+        server's namespace (idx 2 for the first registered namespace), so clients
+        can address it directly, e.g. ``ns=2;s=Device1.Temperature``.
 
         If `on_write` is provided, attempt to register a server-side write callback
         so external OPC UA clients' write operations are delivered immediately.
@@ -76,19 +101,22 @@ class UAServer(OPCServerInterface):
 
         Returns the node handle which can be used later to set_value.
         """
-        assert self._objects is not None, "server not started"
-        # simple path -> nested folders
+        self._ensure_address_space()
         parts = [p for p in path.replace("/", ".").split(".") if p]
-        parent = self._objects
-        for part in parts[:-1]:
-            parent = parent.get_child(part) if parent.get_child(part, False) else parent.add_object(parent.nodeid, part)
-        var_name = parts[-1]
-        # create variable or get existing
-        try:
-            node = parent.get_child(var_name)
+        if not parts:
+            raise ValueError(f"empty OPC UA variable path: {path!r}")
+        dotted = ".".join(parts)
+
+        entry = self._variables.get(path)
+        if entry is not None:
+            node = entry['node']
             node.set_value(value)
-        except Exception:
-            node = parent.add_variable(parent.nodeid, var_name, value)
+            if on_write is None:
+                return node
+        else:
+            from opcua import ua
+            parent = self._folder_for(".".join(parts[:-1]))
+            node = parent.add_variable(ua.NodeId(dotted, self._ns), ua.QualifiedName(parts[-1], self._ns), value)
             node.set_writable()
         # Attempt to attach a native write-callback if available
         registered = False

@@ -60,7 +60,7 @@ class EventLogWidget(QWidget):
         self.chk_verbose.stateChanged.connect(self._refresh_log_view)
         row1_layout.addWidget(self.chk_verbose)
         
-        self.btn_pause = QPushButton("⏸️ Pause")
+        self.btn_pause = QPushButton("Pause")
         self.btn_pause.setCheckable(True)
         self.btn_pause.clicked.connect(self._toggle_pause)
         row1_layout.addWidget(self.btn_pause)
@@ -79,11 +79,11 @@ class EventLogWidget(QWidget):
         self.lbl_device_details.setProperty("class", "note")
         row1_layout.addWidget(self.lbl_device_details)
         
-        self.btn_clear = QPushButton("🗑️ Clear")
+        self.btn_clear = QPushButton("Clear")
         self.btn_clear.clicked.connect(self.clear_log)
         row1_layout.addWidget(self.btn_clear)
         
-        self.btn_export = QPushButton("💾 Export...")
+        self.btn_export = QPushButton("Export...")
         self.btn_export.clicked.connect(self._export_log)
         row1_layout.addWidget(self.btn_export)
         
@@ -93,7 +93,7 @@ class EventLogWidget(QWidget):
         row2_container = QWidget()
         row2_layout = FlowLayout(row2_container)
         
-        self.btn_capture = QPushButton("📡 Capture")
+        self.btn_capture = QPushButton("Start Capture")
         self.btn_capture.setCheckable(True)
         self.btn_capture.clicked.connect(self._toggle_capture)
         row2_layout.addWidget(self.btn_capture)
@@ -153,7 +153,7 @@ class EventLogWidget(QWidget):
         self.btn_browse_log.clicked.connect(self._browse_log_file)
         row2_layout.addWidget(self.btn_browse_log)
 
-        self.btn_open_log = QPushButton("📂")
+        self.btn_open_log = QPushButton("Open")
         self.btn_open_log.setToolTip("Open log file")
         self.btn_open_log.setProperty("class", "icon")
         self.btn_open_log.clicked.connect(self._open_log_file)
@@ -391,15 +391,16 @@ class EventLogWidget(QWidget):
 
         if error:
             apply_button_class(self.btn_capture, "danger")
-            self.btn_capture.setText("📡 Capture")
+            self.btn_capture.setText("Start Capture")
             return
+
 
         if running:
             apply_button_class(self.btn_capture, "success")
-            self.btn_capture.setText("📡 Capturing...")
+            self.btn_capture.setText("Stop Capture")
         else:
             apply_button_class(self.btn_capture, None)
-            self.btn_capture.setText("📡 Capture")
+            self.btn_capture.setText("Start Capture")
 
     def _check_capture_privileges(self) -> str:
         """Check if current process has packet capture privileges.

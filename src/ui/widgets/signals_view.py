@@ -12,6 +12,26 @@ class SignalsViewWidget(QWidget):
     Widget containing the Data Grid and Live Chart.
     Uses tabs to switch between Table View and Chart View.
     """
+    EMPTY_HINT = ("No signals in Live Data.\n\n"
+                  "Right-click a device or node in Device Explorer and choose "
+                  "\"Add to Live Data\", or drag it here.")
+
+    def _on_header_context_menu(self, pos):
+        """Let the user hide columns they do not need (e.g. Modbus columns on an IEC 61850 job)."""
+        from PySide6.QtWidgets import QMenu
+        header = self.table_view.horizontalHeader()
+        menu = QMenu(self)
+        model = self.table_view.model()
+        for col in range(model.columnCount()):
+            title = model.headerData(col, Qt.Horizontal)
+            act = menu.addAction(str(title))
+            act.setCheckable(True)
+            act.setChecked(not header.isSectionHidden(col))
+            act.toggled.connect(lambda checked, c=col: header.setSectionHidden(c, not checked))
+        menu.addSeparator()
+        menu.addAction("Show all columns", lambda: [header.setSectionHidden(c, False) for c in range(model.columnCount())])
+        menu.exec(header.mapToGlobal(pos))
+
     def __init__(self, device_manager, watch_list_manager=None, parent=None):
         super().__init__(parent)
         self.device_manager = device_manager
@@ -185,6 +205,10 @@ class SignalsViewWidget(QWidget):
         self.table_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table_view.customContextMenuRequested.connect(self._on_table_context_menu)
         
+        # Right-click the header to show/hide columns
+        header.setContextMenuPolicy(Qt.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._on_header_context_menu)
+
         # Init Model and Proxy (for filtering)
         self.table_model = SignalTableModel()
         self._proxy_model = QSortFilterProxyModel(self)
@@ -201,11 +225,14 @@ class SignalsViewWidget(QWidget):
         
         # No Signals Overlay
         from PySide6.QtWidgets import QLabel
-        self.lbl_no_signals = QLabel("No signals found (Select a node)", self.table_view)
+        # Parented to the viewport so the column header stays visible
+        self.lbl_no_signals = QLabel(self.EMPTY_HINT, self.table_view.viewport())
         self.lbl_no_signals.setAlignment(Qt.AlignCenter)
+        self.lbl_no_signals.setWordWrap(True)
+        self.lbl_no_signals.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         # Use themed note/empty overlay style
         self.lbl_no_signals.setProperty("class", "note")
-        self.lbl_no_signals.hide()
+        self.lbl_no_signals.show()  # empty on start-up
         
         self.tabs.addTab(self.table_tab, "Live Data")
         
@@ -284,7 +311,7 @@ class SignalsViewWidget(QWidget):
 
         # Update UI state
         self.lbl_no_signals.show()
-        self.lbl_no_signals.resize(self.table_view.size())
+        self.lbl_no_signals.resize(self.table_view.viewport().size())
         if hasattr(self, 'btn_refresh_selected'):
             self.btn_refresh_selected.setEnabled(False)
 
@@ -322,7 +349,7 @@ class SignalsViewWidget(QWidget):
         # Toggle Overlay
         if self.table_model.rowCount() == 0:
             self.lbl_no_signals.show()
-            self.lbl_no_signals.resize(self.table_view.size())
+            self.lbl_no_signals.resize(self.table_view.viewport().size())
         else:
             self.lbl_no_signals.hide()
 
@@ -391,11 +418,19 @@ class SignalsViewWidget(QWidget):
 
     def resizeEvent(self, event):
         """Ensure overlay stays centered."""
-        if hasattr(self, 'lbl_no_signals') and self.lbl_no_signals.isVisible():
-             self.lbl_no_signals.resize(self.table_view.size())
-             self.lbl_no_signals.move(0, 0) # Relative to table view if parented? 
-             # Actually parent is table_view, so 0,0 covers it.
         super().resizeEvent(event)
+        self._fit_empty_overlay()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self._fit_empty_overlay)
+
+    def _fit_empty_overlay(self):
+        lbl = getattr(self, 'lbl_no_signals', None)
+        if lbl is not None:
+            lbl.move(0, 0)
+            lbl.resize(self.table_view.viewport().size())
     # Note: `set_filter_node(node, device_name=None)` above is the canonical
     # method to set the current node and device. Avoid redefining it.
 

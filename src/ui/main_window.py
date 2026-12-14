@@ -511,7 +511,8 @@ class MainWindow(QMainWindow):
         self.toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self.addToolBar(self.toolbar)
 
-        # Populate toolbar with primary actions (icons from theme where possible)
+        # Icons: use the desktop theme where it has one (Linux), otherwise the
+        # Qt built-in standard icons so Windows does not show text-only buttons.
         from PySide6.QtGui import QIcon
         # Actions whose icon is drawn by us (no system theme icon available);
         # recoloured on theme change by _refresh_toolbar_glyphs().
@@ -523,37 +524,27 @@ class MainWindow(QMainWindow):
                 return None  # resolved below once the action exists
             return ic
 
-        new_action = QAction(_icon('document-new', 'New'), 'New', self)
-        new_action.setStatusTip('Create new project')
-        new_action.triggered.connect(self._on_new_project)
-        self.toolbar.addAction(new_action)
+        def _add(text, tip, slot, theme_name, glyph):
+            act = QAction(text, self)
+            self._set_toolbar_icon(act, theme_name, glyph)
+            act.setStatusTip(tip)
+            act.setToolTip(tip)
+            act.triggered.connect(slot)
+            self.toolbar.addAction(act)
+            return act
 
-        open_action = QAction(_icon('document-open', 'Open'), 'Open', self)
-        open_action.setStatusTip('Open project')
-        open_action.triggered.connect(self._on_open_project)
-        self.toolbar.addAction(open_action)
-
-        save_action = QAction(_icon('document-save', 'Save'), 'Save', self)
-        save_action.setStatusTip('Save project')
-        save_action.triggered.connect(self._on_save_project)
-        self.toolbar.addAction(save_action)
+        _add('New', 'Create new project (Ctrl+N)', self._on_new_project, 'document-new', 'file-new')
+        _add('Open', 'Open project (Ctrl+O)', self._on_open_project, 'document-open', 'folder-open')
+        _add('Save', 'Save project (Ctrl+S)', self._on_save_project, 'document-save', 'save')
 
         self.toolbar.addSeparator()
 
-        connect_action = QAction(_icon('list-add', 'Add'), 'Add Device', self)
-        connect_action.setStatusTip('Add a device definition (Offline/Client/Server)')
-        connect_action.triggered.connect(lambda: self._show_connection_dialog())
-        self.toolbar.addAction(connect_action)
-
-        run_action = QAction(_icon('media-playback-start', 'Run'), 'Run', self)
-        run_action.setStatusTip('Start runtime / simulation')
-        run_action.triggered.connect(lambda: getattr(self, '_start_runtime', lambda: None)())
-        self.toolbar.addAction(run_action)
-
-        stop_action = QAction(_icon('media-playback-stop', 'Stop'), 'Stop', self)
-        stop_action.setStatusTip('Stop runtime / simulation')
-        stop_action.triggered.connect(lambda: getattr(self, '_stop_runtime', lambda: None)())
-        self.toolbar.addAction(stop_action)
+        _add('Add Device', 'Add a device definition (Offline/Client/Server)',
+             lambda: self._show_connection_dialog(), 'list-add', 'plus')
+        # Run/Stop were removed: they called _start_runtime/_stop_runtime,
+        # which do not exist, so the buttons did nothing.
+        _add('Import SCD', 'Import devices from an SCL file (SCD/ICD/CID/IID)',
+             self._show_scd_import_dialog, 'document-import', 'import')
 
         self.toolbar.addSeparator()
 
@@ -743,6 +734,12 @@ class MainWindow(QMainWindow):
         # Keep Event Log on the right (not tabbed with bottom panels)
         self.tabifyDockWidget(self.dock_right, self.dock_modbus_slave)
         
+        # removeDockWidget() hides a dock and addDockWidget() does not show it
+        # again, so without a saved layout the Watch List and Event Log never
+        # appeared on a fresh install. Show the core panels explicitly.
+        self.dock_bottom.show()
+        self.dock_events.show()
+
         # Show Data Visualization by default, hide Modbus Slave
         self.dock_right.raise_()
         self.dock_modbus_slave.setVisible(False)
@@ -755,8 +752,11 @@ class MainWindow(QMainWindow):
         
         # Apply initial layout with proper sizing
         # Attempt to load user-saved default layout first
+        self._needs_initial_layout = False
         if not self._load_default_layout():
-             # If no saved layout, use proportional starting defaults
+             # If no saved layout, use proportional starting defaults. Sizes are
+             # applied again on first show, when the final window size is known.
+             self._needs_initial_layout = True
              QTimer.singleShot(50, self._apply_initial_layout)
         else:
              # Ensure floating title is correctly positioned even after restore
@@ -793,19 +793,24 @@ class MainWindow(QMainWindow):
         window_height = self.height()
         
         # Calculate proportional sizes (percentages of window size)
-        left_panel_width = int(window_width * 0.20)    # 20% for device explorer
+        left_panel_width = int(window_width * 0.24)    # ~24% for device explorer
         bottom_panel_height = int(window_height * 0.35) # 35% for bottom panels
         
         # Apply minimum constraints
-        left_panel_width = max(280, min(left_panel_width, 400))   # 280-400px
+        left_panel_width = max(280, min(left_panel_width, 440))   # 280-440px
         bottom_panel_height = max(250, min(bottom_panel_height, 500)) # 250-500px
         right_panel_width = max(260, min(int(window_width * 0.22), 420))
         
-        # Set dock sizes
-        self.resizeDocks([self.dock_left], [left_panel_width], Qt.Horizontal)
-        self.resizeDocks([self.dock_right], [bottom_panel_height], Qt.Vertical)
-        if hasattr(self, 'dock_events'):
-            self.resizeDocks([self.dock_events], [right_panel_width], Qt.Horizontal)
+        # Set dock sizes. The central widget is hidden, so Device Explorer and
+        # Event Log share the top row: give the log the remainder explicitly.
+        if hasattr(self, 'dock_events') and self.dock_events.isVisible():
+            self.resizeDocks([self.dock_left, self.dock_events],
+                             [left_panel_width, max(right_panel_width, window_width - left_panel_width)],
+                             Qt.Horizontal)
+        else:
+            self.resizeDocks([self.dock_left], [left_panel_width], Qt.Horizontal)
+        top_height = max(200, window_height - bottom_panel_height)
+        self.resizeDocks([self.dock_left, self.dock_right], [top_height, bottom_panel_height], Qt.Vertical)
     
     def _on_dock_visibility_changed(self, visible):
         """Handle dock widget visibility changes to restore proper placement."""
@@ -876,6 +881,12 @@ class MainWindow(QMainWindow):
                 [right_width],
                 Qt.Horizontal
             ))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, '_needs_initial_layout', False):
+            self._needs_initial_layout = False
+            QTimer.singleShot(150, self._apply_initial_layout)
 
     def resizeEvent(self, event):
         # Keep floating title bar stretched across the top
@@ -999,15 +1010,14 @@ class MainWindow(QMainWindow):
             try:
                 w = self.width()
                 h = self.height()
-                if hasattr(self, 'dock_left'):
-                    left_w = max(220, min(420, int(w * 0.22)))
-                    self.resizeDocks([self.dock_left], [left_w], Qt.Horizontal)
+                left_w = max(220, min(420, int(w * 0.22)))
                 if hasattr(self, 'dock_right'):
                     bottom_h = max(220, min(520, int(h * 0.36)))
                     self.resizeDocks([self.dock_right], [bottom_h], Qt.Vertical)
-                if hasattr(self, 'dock_events'):
-                    right_w = max(260, min(420, int(w * 0.22)))
-                    self.resizeDocks([self.dock_events], [right_w], Qt.Horizontal)
+                if hasattr(self, 'dock_left') and hasattr(self, 'dock_events'):
+                    self.resizeDocks([self.dock_left, self.dock_events], [left_w, max(260, w - left_w)], Qt.Horizontal)
+                elif hasattr(self, 'dock_left'):
+                    self.resizeDocks([self.dock_left], [left_w], Qt.Horizontal)
             except Exception:
                 pass
 

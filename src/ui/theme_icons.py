@@ -38,6 +38,17 @@ _TEMPLATES: Dict[str, str] = {
             'stroke="{c}" stroke-width="1.2"/>',
     "contrast": '<circle cx="8" cy="8" r="6" fill="none" stroke="{c}" stroke-width="1.3"/>'
                 '<path d="M8 2a6 6 0 0 1 0 12z" fill="{c}"/>',
+    "file-new": '<path d="M4 1.5h5l3 3v10H4z" fill="none" stroke="{c}" stroke-width="1.3" stroke-linejoin="round"/>'
+                '<path d="M9 1.5v3h3" fill="none" stroke="{c}" stroke-width="1.3" stroke-linejoin="round"/>',
+    "folder-open": '<path d="M1.5 4h4.5l1.5 1.5h7v8h-13z" fill="none" stroke="{c}" stroke-width="1.3" '
+                   'stroke-linejoin="round"/>',
+    "save": '<path d="M2.5 2.5h9l2 2v9h-11z" fill="none" stroke="{c}" stroke-width="1.3" stroke-linejoin="round"/>'
+            '<rect x="5" y="2.5" width="5" height="3.5" fill="none" stroke="{c}" stroke-width="1.2"/>'
+            '<rect x="4.5" y="9" width="7" height="4.5" fill="none" stroke="{c}" stroke-width="1.2"/>',
+    "plus": '<path d="M8 3v10M3 8h10" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round"/>',
+    "import": '<path d="M8 2v8M4.5 6.5L8 10l3.5-3.5" fill="none" stroke="{c}" stroke-width="1.6" '
+              'stroke-linecap="round" stroke-linejoin="round"/>'
+              '<path d="M2.5 11v2.5h11V11" fill="none" stroke="{c}" stroke-width="1.4" stroke-linecap="round"/>',
     "layout-reset": '<rect x="2" y="2.5" width="12" height="11" rx="1.5" fill="none" stroke="{c}" '
                     'stroke-width="1.3"/><path d="M6 2.5v11M6 9h8" fill="none" stroke="{c}" stroke-width="1.3"/>',
 }

@@ -3,7 +3,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from src.core.device_manager import DeviceManager
-from src.ui.widgets.device_tree import DeviceTree
+from src.ui.widgets.device_tree import DeviceTreeWidget as DeviceTree
 from src.models.device_models import DeviceConfig, DeviceType
 
 
@@ -23,6 +23,8 @@ class FakeDialog:
         return True
     def get_config(self):
         return self._cfg
+    def get_connect_immediately(self):
+        return False
 
 
 def test_quickadd_opc_client_invokes_add_device(monkeypatch, qtbot):
@@ -30,9 +32,10 @@ def test_quickadd_opc_client_invokes_add_device(monkeypatch, qtbot):
     tree = DeviceTree(dm)
     qtbot.addWidget(tree)
 
-    # Replace ConnectionDialog in device_tree module with FakeDialog
-    import src.ui.widgets.device_tree as dt_mod
-    monkeypatch.setattr(dt_mod, 'ConnectionDialog', FakeDialog, raising=False)
+    # The quick-add path opens the dialog through add_device_workflow; replace
+    # it there so no modal dialog blocks the test run.
+    import src.ui.widgets.add_device_workflow as wf_mod
+    monkeypatch.setattr(wf_mod, 'ConnectionDialog', FakeDialog)
 
     called = {}
 

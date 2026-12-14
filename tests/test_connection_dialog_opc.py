@@ -25,7 +25,8 @@ def test_connection_dialog_includes_opc_and_returns_endpoint(qtbot):
     assert idx >= 0
     dlg.type_input.setCurrentIndex(idx)
 
-    # Endpoint should be visible
+    # Endpoint should be visible once the dialog is shown
+    dlg.show()
     assert dlg.opc_endpoint_input.isVisible()
     dlg.opc_endpoint_input.setText("opc.tcp://127.0.0.1:4840")
 
