@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from typing import Optional, Any
 
@@ -12,6 +13,11 @@ from src.core.scd_parser import SCDParser
 from src.protocols.iec61850 import lib61850 as lib
 
 logger = logging.getLogger(__name__)
+
+
+def _now_ms() -> int:
+    """Current UTC time in milliseconds (the bindings do not expose Hal_getTimeInMs)."""
+    return int(time.time() * 1000)
 
 
 class IEC61850ServerAdapter(BaseProtocol):
@@ -705,12 +711,12 @@ class IEC61850ServerAdapter(BaseProtocol):
                 return s.decode('utf-8')
             return s
         elif vtype == lib.MMS_BIT_STRING:
-            if hasattr(lib, "MmsValue_getBitStringAsInteger"):
-                return lib.MmsValue_getBitStringAsInteger(mms_val)
             size = lib.MmsValue_getBitStringSize(mms_val)
             val = 0
             for i in range(size):
-                if lib.MmsValue_getBitStringBit(mms_val, i): val |= (1 << i)
+                if lib.MmsValue_getBitStringBit(mms_val, i):
+                    # 2-bit coded enums (Dbpos/Tcmd) are MSB-first: "10" = 2 = on/closed
+                    val |= (1 << (size - 1 - i)) if size == 2 else (1 << i)
             return val
         return f"[MmsType {vtype}]"
 
@@ -1155,6 +1161,12 @@ class IEC61850ServerAdapter(BaseProtocol):
                 da_name = parts[-1]
                 do_path = parts[:-1]
 
+                # Control DOs created via CDC/manual DPC already contain their full
+                # structure (SBOw/Oper/Cancel/origin...). Signals such as
+                # "Pos.SBOw.ctlVal" must not re-create those structs as duplicates.
+                if (addr_ld_norm, ln_name, do_path[0]) in self._cdc_control_dos:
+                    continue
+
                 parent = ctypes.cast(lnode, ctypes.POINTER(lib.ModelNode))
                 current_path = []
                 for i, do_name in enumerate(do_path):
@@ -1378,11 +1390,38 @@ class IEC61850ServerAdapter(BaseProtocol):
                                     if hasattr(lib, "CDC_DPC_create"):
                                         print(f"[CTRL_CREATE] Using CDC_DPC_create for {key}", flush=True)
                                         try:
+                                            # CDC_DPC_create(name, parent, options, controlOptions):
+                                            # "options" are CDC_OPTION_* flags (passing the ctlModel
+                                            # here added a stray "d"); "controlOptions" carry the
+                                            # control model plus optional control attributes.
+                                            cdc_ctl_options = ctl_model_val | (
+                                                lib.CDC_CTL_OPTION_ORIGIN
+                                                | lib.CDC_CTL_OPTION_CTL_NUM
+                                                | lib.CDC_CTL_OPTION_OP_RCVD
+                                                | lib.CDC_CTL_OPTION_OP_OK
+                                                | lib.CDC_CTL_OPTION_T_OP_OK
+                                                | lib.CDC_CTL_OPTION_OPER_TIMEOUT
+                                            )
+                                            if ctl_model_val in (
+                                                lib.CDC_CTL_MODEL_SBO_NORMAL,
+                                                lib.CDC_CTL_MODEL_SBO_ENHANCED,
+                                                lib.CDC_CTL_MODEL_DIRECT_ENHANCED,
+                                            ):
+                                                # Without HAS_CANCEL there is no Pos.Cancel, so a
+                                                # client cannot abort a selection.
+                                                cdc_ctl_options |= lib.CDC_CTL_MODEL_HAS_CANCEL
+                                            if ctl_model_val in (
+                                                lib.CDC_CTL_MODEL_SBO_NORMAL,
+                                                lib.CDC_CTL_MODEL_SBO_ENHANCED,
+                                            ):
+                                                cdc_ctl_options |= (
+                                                    lib.CDC_CTL_OPTION_ST_SELD | lib.CDC_CTL_OPTION_SBO_TIMEOUT
+                                                )
                                             new_do = lib.CDC_DPC_create(
                                                 do_name.encode("utf-8"),
                                                 parent,
-                                                ctl_model_val,
-                                                control_options,
+                                                0,
+                                                cdc_ctl_options,
                                             )
                                             if new_do:
                                                 self._cdc_control_dos.add(key)
@@ -1656,7 +1695,7 @@ class IEC61850ServerAdapter(BaseProtocol):
                             lib.MmsValue_delete(st_val)
 
                         if ctx.get("t"):
-                            ts = int(lib.Hal_getTimeInMs())
+                            ts = _now_ms()
                             lib.IedServer_updateUTCTimeAttributeValue(self.server, ctx["t"], ts)
 
                         logger.info(f"[SBO_BRIDGE] Operate applied for {ref} (state={state})")
@@ -1771,7 +1810,7 @@ class IEC61850ServerAdapter(BaseProtocol):
                     self._control_handler_params.append(direct_param)
                     self._control_handler_ptrs.append(direct_p_obj)
                     logger.info(f"✓ Registered direct-control handler for {ref} (ctlModel={ctl_model_str})")
-                    print(f"[SBO_REGISTER] ✓ Direct-control handler for {ref}", flush=True)
+                    print(f"[SBO_REGISTER] Direct-control handler for {ref}", flush=True)
                     registered_count += 1
                 except Exception as e:
                     logger.error(f"[DIRECT] Failed to register handler for {ref}: {e}", exc_info=True)
@@ -1910,7 +1949,7 @@ class IEC61850ServerAdapter(BaseProtocol):
                 self._control_handler_ptrs.append(p_obj)
 
                 logger.info(f"✓ Registered SBO handlers for {ref} (ctlModel={ctl_model_str})")
-                print(f"[SBO_REGISTER] ✓ Registered handlers for {ref}", flush=True)
+                print(f"[SBO_REGISTER] Registered handlers for {ref}", flush=True)
                 registered_count += 1
                 
             except Exception as e:
@@ -2158,49 +2197,23 @@ class IEC61850ServerAdapter(BaseProtocol):
     def _make_sbo_check_handler(self, ctx):
         @lib.ControlPerformCheckHandler
         def _handler(action, _param, value, _test, _interlock_check):
+            ref = ctx.get("ref", "?")
             try:
                 import ctypes
-                ref = ctx["ref"]
-                now = int(lib.Hal_getTimeInMs())
+                now = _now_ms()
 
+                # Selection state (which client holds the select, sboTimeout expiry,
+                # "already selected" / "not selected" causes) is enforced by
+                # libiec61850 itself for SBO control models. Tracking it again here
+                # used to reject every re-select for 30 s after a cancelled or failed
+                # operate, so this handler only records it for diagnostics.
                 if lib.ControlAction_isSelect(action):
-                    logger.info(f"[SBO] Select request received for {ref}")
-                    selected_at = self._sbo_state.get(ref)
-                    
-                    # Check if already selected and selection is still valid
-                    if selected_at and (now - selected_at) < self._sbo_select_timeout_ms:
-                        logger.warning(f"[SBO] {ref} already selected (age={(now-selected_at)}ms)")
-                        lib.ControlAction_setAddCause(action, lib.ADD_CAUSE_OBJECT_ALREADY_SELECTED)
-                        return lib.CONTROL_OBJECT_ACCESS_DENIED
-
-                    # Accept new selection
                     self._sbo_state[ref] = now
-                    logger.info(f"[SBO] ✓ Select ACCEPTED for {ref}")
+                    logger.info(f"[SBO] Select ACCEPTED for {ref}")
                     return lib.CONTROL_ACCEPTED
 
-                # Operate: require prior selection
-                if not lib.ControlAction_isSelect(action):
-                    logger.info(f"[SBO] Operate request received for {ref}")
-                    selected_at = self._sbo_state.get(ref)
-                    
-                    if not selected_at:
-                        logger.warning(f"[SBO] {ref} not selected - rejecting operate")
-                        try:
-                            # Not all versions have setAddCause
-                            if hasattr(lib, "ControlAction_setAddCause"):
-                                lib.ControlAction_setAddCause(action, lib.ADD_CAUSE_OBJECT_NOT_SELECTED)
-                        except Exception:
-                            pass
-                        return lib.CONTROL_WAITING_FOR_SELECT
-                    
-                    if (now - selected_at) > self._sbo_select_timeout_ms:
-                        logger.warning(f"[SBO] {ref} selection expired (age={(now-selected_at)}ms)")
-                        try:
-                            if hasattr(lib, "ControlAction_setAddCause"):
-                                lib.ControlAction_setAddCause(action, lib.ADD_CAUSE_OBJECT_NOT_SELECTED)
-                        except Exception:
-                            pass
-                        return lib.CONTROL_WAITING_FOR_SELECT
+                logger.info(f"[SBO] Operate request received for {ref}")
+                selected_at = self._sbo_state.get(ref) or now
 
                 # Process Interlocking Check
                 if _interlock_check and hasattr(lib, "MmsValue_getBoolean"):
@@ -2216,8 +2229,8 @@ class IEC61850ServerAdapter(BaseProtocol):
                             is_close = bool(lib.MmsValue_toInt32(value))
                         elif cmd_val_type == lib.MMS_BIT_STRING:
                             # Usually 2-bit for Pos: 01=Off(Open), 10=On(Close)
-                            if hasattr(lib, "MmsValue_getBitStringAsInteger"):
-                                bit_val = lib.MmsValue_getBitStringAsInteger(value)
+                            if hasattr(lib, "MmsValue_getBitStringAsIntegerBigEndian"):
+                                bit_val = lib.MmsValue_getBitStringAsIntegerBigEndian(value)
                                 if bit_val == 2: is_close = True  # 10=on
                                 elif bit_val == 1: is_close = False # 01=off
                         
@@ -2279,13 +2292,13 @@ class IEC61850ServerAdapter(BaseProtocol):
                     except Exception as ie:
                         logger.error(f"[SBO] Interlock evaluation error: {ie}")
 
-                logger.info(f"[SBO] ✓ Operate ACCEPTED for {ref} (selected {now-selected_at}ms ago)")
-                return lib.CONTROL_ACCEPTED
-                
-                logger.debug(f"[SBO] Unknown action type for {ref}")
+                logger.info(f"[SBO] Operate ACCEPTED for {ref} (selected {now - selected_at}ms ago)")
                 return lib.CONTROL_ACCEPTED
             except Exception as e:
                 logger.error(f"[SBO] Exception in check handler for {ref}: {e}", exc_info=True)
+                # Never fall through with None: ctypes cannot convert it and the
+                # stack would see an arbitrary result.
+                return lib.CONTROL_HARDWARE_FAULT
         return _handler
 
     def _make_sbo_control_handler(self, ctx):
@@ -2355,13 +2368,13 @@ class IEC61850ServerAdapter(BaseProtocol):
 
                 # Update timestamp if available
                 if ctx.get("t"):
-                    ts = int(lib.Hal_getTimeInMs())
+                    ts = _now_ms()
                     lib.IedServer_updateUTCTimeAttributeValue(self.server, ctx["t"], ts)
                     logger.debug(f"[SBO] Updated timestamp for {ref}")
 
                 # Clear selection on operate
                 self._sbo_state.pop(ref, None)
-                logger.info(f"[SBO] ✓ Control operation completed for {ref} (state={state_bool})")
+                logger.info(f"[SBO] Control operation completed for {ref} (state={state_bool})")
                 return lib.CONTROL_RESULT_OK
             except Exception as e:
                 logger.error(f"[SBO] Exception in control handler for {ref}: {e}", exc_info=True)
