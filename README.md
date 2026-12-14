@@ -19,6 +19,19 @@ pip install -r requirements.txt
 python src/main.py
 ```
 
+### Build a Windows executable
+
+After installing the project dependencies, install PyInstaller and build from
+the repository root in PowerShell:
+
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --clean --noconfirm SCADA_Scout.spec
+```
+
+The standalone executable is created at `dist\SCADA_Scout.exe`. User
+configuration files such as `devices.json` are not bundled.
+
 ### Optional: OPC UA support
 
 OPC UA is provided as an opt-in extension (server + client). To install the
