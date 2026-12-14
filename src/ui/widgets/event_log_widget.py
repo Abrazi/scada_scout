@@ -38,17 +38,9 @@ class EventLogWidget(QWidget):
         
         self.le_filter = QLineEdit()
         self.le_filter.setPlaceholderText("Filter events (e.g., 'error', 'level:ERROR', 'source:DeviceName', 'connection')")
-        self.le_filter.setMaximumHeight(25)
+        self.le_filter.setClearButtonEnabled(True)
         self.le_filter.textChanged.connect(self._on_filter_text_changed)
         filter_bar_layout.addWidget(self.le_filter)
-        
-        self.btn_filter_clear = QPushButton("✕")
-        self.btn_filter_clear.setMaximumWidth(30)
-        self.btn_filter_clear.setToolTip("Clear filter")
-        self.btn_filter_clear.clicked.connect(lambda: self.le_filter.clear())
-        filter_bar_layout.addWidget(self.btn_filter_clear)
-        
-        layout.addLayout(filter_bar_layout)
         
         # Control buttons in two rows for better flexibility
         # Row 1: Basic controls
@@ -59,7 +51,7 @@ class EventLogWidget(QWidget):
         self.chk_verbose.stateChanged.connect(self._refresh_log_view)
         row1_layout.addWidget(self.chk_verbose)
         
-        self.btn_pause = QPushButton("⏸️ Pause")
+        self.btn_pause = QPushButton("Pause")
         self.btn_pause.setCheckable(True)
         self.btn_pause.clicked.connect(self._toggle_pause)
         row1_layout.addWidget(self.btn_pause)
@@ -69,30 +61,38 @@ class EventLogWidget(QWidget):
         self.combo_source.addItem("All Sources")
         self.combo_source.addItem("Application")
         self.combo_source.currentTextChanged.connect(self._apply_source_filter)
-        self.combo_source.setMinimumWidth(300)  # Wider to show device details in dropdown
+        self.combo_source.setMinimumWidth(180)
         row1_layout.addWidget(self.combo_source)
         
         # Device details label — shows connection info for selected device
         self.lbl_device_details = QLabel("")
-        self.lbl_device_details.setStyleSheet("color: #808080; font-size: 9px; margin-left: 8px;")
+        self.lbl_device_details.setStyleSheet("color: #808080; font-size: 8pt; margin-left: 8px;")
         self.lbl_device_details.setMinimumWidth(200)
         row1_layout.addWidget(self.lbl_device_details)
         
-        self.btn_clear = QPushButton("🗑️ Clear")
+        self.btn_clear = QPushButton("Clear")
         self.btn_clear.clicked.connect(self.clear_log)
         row1_layout.addWidget(self.btn_clear)
         
-        self.btn_export = QPushButton("💾 Export...")
+        self.btn_export = QPushButton("Export...")
         self.btn_export.clicked.connect(self._export_log)
         row1_layout.addWidget(self.btn_export)
         
         row1_layout.addStretch()
+
+        # Packet capture is an occasional diagnostic tool: keep its controls
+        # folded away so the log itself gets the space.
+        self.btn_toggle_capture_bar = QPushButton("Packet capture ▸")
+        self.btn_toggle_capture_bar.setCheckable(True)
+        self.btn_toggle_capture_bar.setToolTip("Show packet capture and capture-to-file controls")
+        row1_layout.addWidget(self.btn_toggle_capture_bar)
+        layout.addLayout(filter_bar_layout)
         layout.addLayout(row1_layout)
 
         # Row 2: Packet Capture Controls
         row2_layout = QHBoxLayout()
         
-        self.btn_capture = QPushButton("📡 Capture")
+        self.btn_capture = QPushButton("Start Capture")
         self.btn_capture.setCheckable(True)
         self.btn_capture.clicked.connect(self._toggle_capture)
         row2_layout.addWidget(self.btn_capture)
@@ -152,9 +152,8 @@ class EventLogWidget(QWidget):
         self.btn_browse_log.clicked.connect(self._browse_log_file)
         row2_layout.addWidget(self.btn_browse_log)
 
-        self.btn_open_log = QPushButton("📂")
+        self.btn_open_log = QPushButton("Open")
         self.btn_open_log.setToolTip("Open log file")
-        self.btn_open_log.setMaximumWidth(40)
         self.btn_open_log.clicked.connect(self._open_log_file)
         row2_layout.addWidget(self.btn_open_log)
 
@@ -181,7 +180,16 @@ class EventLogWidget(QWidget):
         row2_layout.addWidget(self.btn_apply_rotation)
 
         row2_layout.addStretch()
-        layout.addLayout(row2_layout)
+        self.capture_bar = QWidget()
+        row2_layout.setContentsMargins(0, 0, 0, 0)
+        self.capture_bar.setLayout(row2_layout)
+        self.capture_bar.setVisible(False)
+        layout.addWidget(self.capture_bar)
+
+        def _toggle_capture_bar(checked):
+            self.capture_bar.setVisible(checked)
+            self._refresh_capture_toggle_text()
+        self.btn_toggle_capture_bar.toggled.connect(_toggle_capture_bar)
 
         # Populate interfaces initially
         self._populate_interfaces()
@@ -378,6 +386,13 @@ class EventLogWidget(QWidget):
         else:
             self.log_event("PACKET", "Network", summary)
 
+    def _refresh_capture_toggle_text(self):
+        btn = getattr(self, 'btn_toggle_capture_bar', None)
+        if btn is None:
+            return
+        label = "Packet capture (running)" if getattr(self, '_capture_running', False) else "Packet capture"
+        btn.setText(f"{label} {'▾' if btn.isChecked() else '▸'}")
+
     def _update_capture_button_style(self, running: bool, error: bool = False):
         """Visually update the capture button to indicate running/stopped/error."""
         # Use themed button classes instead of inline styles
@@ -391,15 +406,18 @@ class EventLogWidget(QWidget):
 
         if error:
             apply_button_class(self.btn_capture, "danger")
-            self.btn_capture.setText("📡 Capture")
+            self.btn_capture.setText("Start Capture")
             return
+
+        self._capture_running = running
+        self._refresh_capture_toggle_text()
 
         if running:
             apply_button_class(self.btn_capture, "success")
-            self.btn_capture.setText("📡 Capturing...")
+            self.btn_capture.setText("Stop Capture")
         else:
             apply_button_class(self.btn_capture, None)
-            self.btn_capture.setText("📡 Capture")
+            self.btn_capture.setText("Start Capture")
 
     def _check_capture_privileges(self) -> str:
         """Check if current process has packet capture privileges.

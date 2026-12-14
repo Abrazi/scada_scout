@@ -158,6 +158,10 @@ class MainWindow(QMainWindow):
         self._central_placeholder.setText('<div style="font-size:14pt; color:var(--text-muted)">📄</div><div style="margin-top:8px;">No project open — click <b>Open</b> or <b>New</b></div>')
         placeholder_layout.addWidget(self._central_placeholder)
         self._central_placeholder.hide()  # shown only when workspace truly empty
+        # All content lives in dock panels. A visible but empty central widget
+        # left a blank gap between Device Explorer and the Event Log; hidden,
+        # QMainWindow gives that space to the docks.
+        central_widget.hide()
         
         # Standard menu bar
         menu_bar = self.menu_bar
@@ -524,70 +528,46 @@ class MainWindow(QMainWindow):
         self.toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self.addToolBar(self.toolbar)
 
-        # Populate toolbar with primary actions (icons from theme where possible)
+        # Icons: use the desktop theme where it has one (Linux), otherwise the
+        # Qt built-in standard icons so Windows does not show text-only buttons.
         from PySide6.QtGui import QIcon
-        def _icon(name, fallback_text=None):
-            ic = QIcon.fromTheme(name)
-            if ic.isNull() and fallback_text:
-                # Create a simple text-based icon substitute using QIcon.fromTheme fallback
-                return QIcon()
+        from PySide6.QtWidgets import QStyle
+        self.toolbar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+
+        def _icon(theme_name, standard_pixmap):
+            ic = QIcon.fromTheme(theme_name)
+            if ic.isNull():
+                ic = self.style().standardIcon(standard_pixmap)
             return ic
 
-        new_action = QAction(_icon('document-new', 'New'), 'New', self)
-        new_action.setStatusTip('Create new project')
-        new_action.triggered.connect(self._on_new_project)
-        self.toolbar.addAction(new_action)
+        def _add(theme_name, std, text, tip, slot, shortcut_hint=None):
+            act = QAction(_icon(theme_name, std), text, self)
+            act.setStatusTip(tip)
+            act.setToolTip(f"{tip} ({shortcut_hint})" if shortcut_hint else tip)
+            act.triggered.connect(slot)
+            self.toolbar.addAction(act)
+            return act
 
-        open_action = QAction(_icon('document-open', 'Open'), 'Open', self)
-        open_action.setStatusTip('Open project')
-        open_action.triggered.connect(self._on_open_project)
-        self.toolbar.addAction(open_action)
-
-        save_action = QAction(_icon('document-save', 'Save'), 'Save', self)
-        save_action.setStatusTip('Save project')
-        save_action.triggered.connect(self._on_save_project)
-        self.toolbar.addAction(save_action)
-
+        _add('document-new', QStyle.SP_FileIcon, 'New', 'Create new project', self._on_new_project, 'Ctrl+N')
+        _add('document-open', QStyle.SP_DialogOpenButton, 'Open', 'Open project', self._on_open_project, 'Ctrl+O')
+        _add('document-save', QStyle.SP_DialogSaveButton, 'Save', 'Save project', self._on_save_project, 'Ctrl+S')
         self.toolbar.addSeparator()
-
-        connect_action = QAction(_icon('list-add', 'Add'), 'Add Device', self)
-        connect_action.setStatusTip('Add a device definition (Offline/Client/Server)')
-        connect_action.triggered.connect(lambda: self._show_connection_dialog())
-        self.toolbar.addAction(connect_action)
-
-        run_action = QAction(_icon('media-playback-start', 'Run'), 'Run', self)
-        run_action.setStatusTip('Start runtime / simulation')
-        run_action.triggered.connect(lambda: getattr(self, '_start_runtime', lambda: None)())
-        self.toolbar.addAction(run_action)
-
-        stop_action = QAction(_icon('media-playback-stop', 'Stop'), 'Stop', self)
-        stop_action.setStatusTip('Stop runtime / simulation')
-        stop_action.triggered.connect(lambda: getattr(self, '_stop_runtime', lambda: None)())
-        self.toolbar.addAction(stop_action)
-
+        _add('list-add', QStyle.SP_FileDialogNewFolder, 'Add Device',
+             'Add a device definition (Offline/Client/Server)', lambda: self._show_connection_dialog())
+        _add('document-import', QStyle.SP_FileDialogContentsView, 'Import SCD',
+             'Import devices from an SCL file (SCD/ICD/CID/IID)', self._show_scd_import_dialog)
         self.toolbar.addSeparator()
-
-        reset_action = QAction(_icon('view-refresh', 'Reset'), 'Reset Layout', self)
-        reset_action.setStatusTip('Reset layout to default')
-        reset_action.triggered.connect(self._on_reset_layout)
-        self.toolbar.addAction(reset_action)
-
-        settings_action = QAction(_icon('preferences-system', 'Settings'), 'Settings', self)
-        settings_action.setStatusTip('Open settings')
-        settings_action.triggered.connect(self._show_settings_dialog)
-        self.toolbar.addAction(settings_action)
-
-        # Small theme toggle on the far right
-        self.toolbar.addSeparator()
-        toggle_theme_action = QAction(_icon('color-management', 'Theme'), 'Toggle Theme', self)
-        toggle_theme_action.setStatusTip('Toggle Epic Dark/Bright theme')
-        toggle_theme_action.triggered.connect(self._toggle_theme)
-        self.toolbar.addAction(toggle_theme_action)
+        _add('view-refresh', QStyle.SP_BrowserReload, 'Reset Layout', 'Reset panels to the default layout',
+             self._on_reset_layout)
+        _add('preferences-system', QStyle.SP_FileDialogDetailedView, 'Settings', 'Open settings',
+             self._show_settings_dialog)
+        _add('color-management', QStyle.SP_DesktopIcon, 'Theme', 'Toggle dark / bright theme',
+             self._toggle_theme)
 
         # Ensure toolbar is visible and set reasonable icon size (may be overridden by settings)
         try:
             from PySide6.QtCore import QSize
-            icon_size = 24
+            icon_size = 18
             self.toolbar.setIconSize(QSize(icon_size, icon_size))
             self.toolbar.show()
         except Exception:
@@ -729,6 +709,12 @@ class MainWindow(QMainWindow):
         # Keep Event Log on the right (not tabbed with bottom panels)
         self.tabifyDockWidget(self.dock_right, self.dock_modbus_slave)
         
+        # removeDockWidget() hides a dock and addDockWidget() does not show it
+        # again, so without a saved layout the Watch List and Event Log never
+        # appeared on a fresh install. Show the core panels explicitly.
+        self.dock_bottom.show()
+        self.dock_events.show()
+
         # Show Data Visualization by default, hide Modbus Slave
         self.dock_right.raise_()
         self.dock_modbus_slave.setVisible(False)
@@ -741,8 +727,11 @@ class MainWindow(QMainWindow):
         
         # Apply initial layout with proper sizing
         # Attempt to load user-saved default layout first
+        self._needs_initial_layout = False
         if not self._load_default_layout():
-             # If no saved layout, use proportional starting defaults
+             # If no saved layout, use proportional starting defaults. Sizes are
+             # applied again on first show, when the final window size is known.
+             self._needs_initial_layout = True
              QTimer.singleShot(50, self._apply_initial_layout)
         else:
              # Ensure floating title is correctly positioned even after restore
@@ -779,19 +768,24 @@ class MainWindow(QMainWindow):
         window_height = self.height()
         
         # Calculate proportional sizes (percentages of window size)
-        left_panel_width = int(window_width * 0.20)    # 20% for device explorer
+        left_panel_width = int(window_width * 0.24)    # ~24% for device explorer
         bottom_panel_height = int(window_height * 0.35) # 35% for bottom panels
         
         # Apply minimum constraints
-        left_panel_width = max(280, min(left_panel_width, 400))   # 280-400px
+        left_panel_width = max(280, min(left_panel_width, 440))   # 280-440px
         bottom_panel_height = max(250, min(bottom_panel_height, 500)) # 250-500px
         right_panel_width = max(260, min(int(window_width * 0.22), 420))
         
-        # Set dock sizes
-        self.resizeDocks([self.dock_left], [left_panel_width], Qt.Horizontal)
-        self.resizeDocks([self.dock_right], [bottom_panel_height], Qt.Vertical)
-        if hasattr(self, 'dock_events'):
-            self.resizeDocks([self.dock_events], [right_panel_width], Qt.Horizontal)
+        # Set dock sizes. The central widget is hidden, so Device Explorer and
+        # Event Log share the top row: give the log the remainder explicitly.
+        if hasattr(self, 'dock_events') and self.dock_events.isVisible():
+            self.resizeDocks([self.dock_left, self.dock_events],
+                             [left_panel_width, max(right_panel_width, window_width - left_panel_width)],
+                             Qt.Horizontal)
+        else:
+            self.resizeDocks([self.dock_left], [left_panel_width], Qt.Horizontal)
+        top_height = max(200, window_height - bottom_panel_height)
+        self.resizeDocks([self.dock_left, self.dock_right], [top_height, bottom_panel_height], Qt.Vertical)
     
     def _on_dock_visibility_changed(self, visible):
         """Handle dock widget visibility changes to restore proper placement."""
@@ -862,6 +856,12 @@ class MainWindow(QMainWindow):
                 [right_width],
                 Qt.Horizontal
             ))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, '_needs_initial_layout', False):
+            self._needs_initial_layout = False
+            QTimer.singleShot(150, self._apply_initial_layout)
 
     def resizeEvent(self, event):
         # Keep floating title bar stretched across the top
@@ -985,15 +985,14 @@ class MainWindow(QMainWindow):
             try:
                 w = self.width()
                 h = self.height()
-                if hasattr(self, 'dock_left'):
-                    left_w = max(220, min(420, int(w * 0.22)))
-                    self.resizeDocks([self.dock_left], [left_w], Qt.Horizontal)
+                left_w = max(220, min(420, int(w * 0.22)))
                 if hasattr(self, 'dock_right'):
                     bottom_h = max(220, min(520, int(h * 0.36)))
                     self.resizeDocks([self.dock_right], [bottom_h], Qt.Vertical)
-                if hasattr(self, 'dock_events'):
-                    right_w = max(260, min(420, int(w * 0.22)))
-                    self.resizeDocks([self.dock_events], [right_w], Qt.Horizontal)
+                if hasattr(self, 'dock_left') and hasattr(self, 'dock_events'):
+                    self.resizeDocks([self.dock_left, self.dock_events], [left_w, max(260, w - left_w)], Qt.Horizontal)
+                elif hasattr(self, 'dock_left'):
+                    self.resizeDocks([self.dock_left], [left_w], Qt.Horizontal)
             except Exception:
                 pass
 
@@ -1275,12 +1274,12 @@ class MainWindow(QMainWindow):
         QApplication.instance().setFont(app_font)
 
         # Layout sizes
-        widget_padding = settings.value("widget_padding", 8, type=int)
+        widget_padding = settings.value("widget_padding", 4, type=int)
         button_padding = settings.value("button_padding", 8, type=int)
         border_radius = settings.value("border_radius", 4, type=int)
-        button_height = settings.value("button_height", 32, type=int)
-        input_height = settings.value("input_height", 32, type=int)
-        icon_size = settings.value("icon_size", 24, type=int)
+        button_height = settings.value("button_height", 26, type=int)
+        input_height = settings.value("input_height", 26, type=int)
+        icon_size = settings.value("icon_size", 18, type=int)
 
         # Windows DPI scaling: scale pixel-based sizes so controls aren't tiny
         try:
@@ -1300,9 +1299,10 @@ class MainWindow(QMainWindow):
         # Build overrides for sizes and fonts so QSS doesn't lock to defaults
         overrides = f"""
 QWidget {{ font-size: {font_size}pt; }}
-QPushButton {{ padding: {button_padding}px; min-height: {button_height}px; border-radius: {border_radius}px; }}
-QToolButton {{ padding: {button_padding}px; border-radius: {border_radius}px; }}
-QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ padding: {widget_padding}px; min-height: {input_height}px; border-radius: {border_radius}px; }}
+QPushButton {{ padding: {max(2, button_padding // 2)}px {button_padding + 4}px; min-height: {max(16, button_height - 2 * max(2, button_padding // 2))}px; border-radius: {border_radius}px; }}
+QToolButton {{ padding: {max(2, button_padding // 2)}px {button_padding}px; border-radius: {border_radius}px; }}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ padding: {widget_padding}px; min-height: {max(16, input_height - 2 * widget_padding)}px; border-radius: {border_radius}px; }}
+QTextEdit, QPlainTextEdit {{ padding: {widget_padding}px; border-radius: {border_radius}px; }}
 QMenuBar::item {{ padding: {widget_padding}px {button_padding + 6}px; font-size: {font_size + 1}pt; }}
 QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-size: {font_size + 1}pt; }}
 """
@@ -1311,30 +1311,26 @@ QTabBar::tab {{ padding: {widget_padding + 2}px {button_padding + 8}px; font-siz
         style_extra = ""
         if style_variant == "Modern":
             style_extra = f"""
-    QPushButton {{ border-radius: {max(4, border_radius)}px; padding: {button_padding + 2}px; }}
+    QPushButton {{ border-radius: {max(4, border_radius)}px; }}
     QToolButton {{ border-radius: {max(4, border_radius)}px; }}
-    QWidget {{ border-radius: {max(4, border_radius)}px; }}
     """
         elif style_variant == "Classic":
             style_extra = f"""
-    QPushButton {{ border-radius: {max(2, border_radius // 2)}px; padding: {max(4, button_padding - 2)}px; }}
+    QPushButton {{ border-radius: {max(2, border_radius // 2)}px; }}
     QToolButton {{ border-radius: {max(2, border_radius // 2)}px; }}
-    QWidget {{ border-radius: {max(2, border_radius // 2)}px; }}
     QWidget {{ font-size: {max(8, font_size - 1)}pt; }}
     """
         elif style_variant == "Flat":
             style_extra = f"""
-    QPushButton {{ border-radius: {max(6, border_radius + 2)}px; padding: {button_padding + 4}px; border: none; }}
+    QPushButton {{ border-radius: {max(6, border_radius + 2)}px; border: none; }}
     QToolButton {{ border-radius: {max(6, border_radius + 2)}px; }}
-    QWidget {{ border-radius: {max(6, border_radius + 2)}px; }}
     """
         # Only append style_extra if not already present in base_style
         overrides += "\n" + style_extra
 
         # Theme is now managed by ThemeManager, so no need to apply base_style manually
         # Just apply the overrides on top of the current theme
-        current_stylesheet = QApplication.instance().styleSheet()
-        QApplication.instance().setStyleSheet(current_stylesheet + "\n" + overrides)
+        self.theme_manager.set_overrides(overrides)
 
         # Apply icon size to toolbar if present
         try:

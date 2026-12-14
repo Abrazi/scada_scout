@@ -9,6 +9,26 @@ from src.ui.widgets.modbus_inspector_dialog import ModbusInspectorDialog
 from src.models.device_models import DeviceType, DeviceRole, infer_device_role
 import logging
 
+
+def _apply_status(item, connected: bool) -> None:
+    """Show device connection state as text plus colour.
+
+    Red was used for "not connected", which on a SCADA screen reads as a fault
+    or alarm. A device that is simply offline is shown neutral grey; colour is
+    never the only cue (the word is always shown).
+    """
+    try:
+        from src.ui.theme_manager import get_theme_manager
+        from src.ui.theme_presets import ColorRole
+        colour = get_theme_manager().get_color(
+            ColorRole.DEVICE_CONNECTED if connected else ColorRole.TEXT_SECONDARY)
+    except Exception:
+        colour = "#2EA043" if connected else "#8B949E"
+    item.setText("● Online" if connected else "○ Offline")
+    item.setForeground(QBrush(QColor(colour)))
+    item.setToolTip("Connected. Double-click to disconnect." if connected
+                    else "Not connected. Double-click to connect.")
+
 logger = logging.getLogger(__name__)
 
 class DraggableTreeView(QTreeView):
@@ -350,7 +370,7 @@ class DeviceTreeWidget(QWidget):
         
         # Header configuration
         self.tree_view.header().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.tree_view.header().setMinimumSectionSize(120)  # Make cells bigger by default
+        self.tree_view.header().setMinimumSectionSize(60)
         self.tree_view.header().setSectionsMovable(True)
         self.tree_view.header().setStretchLastSection(True)
         
@@ -429,8 +449,8 @@ class DeviceTreeWidget(QWidget):
                     name_item.setData(device.config.name, Qt.UserRole)
 
                     # Status (column 1)
-                    status_text = "🟢" if device.connected else "🔴"
-                    status_item = QStandardItem(status_text)
+                    status_item = QStandardItem()
+                    _apply_status(status_item, device.connected)
                     status_item.setEditable(False)
                     status_item.setTextAlignment(Qt.AlignCenter)
                     
@@ -510,7 +530,7 @@ class DeviceTreeWidget(QWidget):
                 desc_item = item.index().siblingAtColumn(2).model().itemFromIndex(item.index().siblingAtColumn(2))
                 type_item = item.index().siblingAtColumn(4).model().itemFromIndex(item.index().siblingAtColumn(4))
                 if status_item:
-                    status_item.setText("🟢" if device.connected else "🔴")
+                    _apply_status(status_item, device.connected)
                 if desc_item:
                     desc_item.setText(device.config.description or device.config.device_type.value)
                 if type_item:
@@ -595,8 +615,8 @@ class DeviceTreeWidget(QWidget):
             name_item.setData(device.config.name, Qt.UserRole)
 
             # Connection status dot (column 1)
-            status_text = "🟢" if device.connected else "🔴"
-            status_item = QStandardItem(status_text)
+            status_item = QStandardItem()
+            _apply_status(status_item, device.connected)
             status_item.setEditable(False)
             status_item.setTextAlignment(Qt.AlignCenter)
             
@@ -747,7 +767,7 @@ class DeviceTreeWidget(QWidget):
             # Status is column 1, name is column 0
             status_item = item.index().siblingAtColumn(1).model().itemFromIndex(item.index().siblingAtColumn(1))
             if status_item:
-                status_item.setText("🟢" if connected else "🔴")
+                _apply_status(status_item, connected)
     
     def _on_double_click(self, index):
         """Handle double-click on tree items."""

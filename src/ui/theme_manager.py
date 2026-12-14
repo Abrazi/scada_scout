@@ -160,10 +160,21 @@ class ThemeManager(QObject):
         from .styles import generate_stylesheet
         
         stylesheet = generate_stylesheet(self._current_theme, self._colors)
-        app.setStyleSheet(stylesheet)
+        overrides = getattr(self, '_overrides', '')
+        app.setStyleSheet(stylesheet + ("\n" + overrides if overrides else ""))
         
         logger.info(f"Applied {self._current_theme.value} theme to application")
     
+    def set_overrides(self, overrides: str) -> None:
+        """Set user size/font overrides (from Settings) layered on the theme.
+
+        Kept separately so a theme toggle does not drop them and repeated
+        Apply clicks do not keep appending to the application stylesheet.
+        """
+        self._overrides = overrides or ""
+        if self._app:
+            self.apply_to_application(self._app)
+
     def is_dark_theme(self) -> bool:
         """Check if current theme is dark."""
         return self._current_theme == ThemeType.DARK

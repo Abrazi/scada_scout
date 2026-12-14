@@ -3,6 +3,7 @@ Professional styling for SCADA Scout application.
 Dynamic QSS stylesheet generation with Epic Dark and Bright themes.
 """
 
+from pathlib import Path
 from typing import Dict
 from .theme_presets import ThemeType, ColorRole
 
@@ -62,7 +63,15 @@ def generate_stylesheet(theme_type: ThemeType, colors: Dict[ColorRole, str]) -> 
     tree_row_odd = colors[ColorRole.TREE_ROW_ODD]
     tree_row_even = colors[ColorRole.TREE_ROW_EVEN]
     tree_row_selected = colors[ColorRole.TREE_ROW_SELECTED]
-    
+
+    # Indicator glyphs (Qt style sheets need forward slashes, also on Windows)
+    _icons_dir = Path(__file__).resolve().parent / "icons"
+    check_icon = (_icons_dir / ("check_dark.svg" if theme_type == ThemeType.DARK else "check_light.svg")).as_posix()
+    radio_icon = (_icons_dir / ("radio_dark.svg" if theme_type == ThemeType.DARK else "radio_light.svg")).as_posix()
+    _suffix = "dark" if theme_type == ThemeType.DARK else "light"
+    chevron_down = (_icons_dir / f"chevron_down_{_suffix}.svg").as_posix()
+    chevron_up = (_icons_dir / f"chevron_up_{_suffix}.svg").as_posix()
+
     return f"""
 /* ==================== Global Styles ==================== */
 QMainWindow, QDialog, QWidget {{
@@ -187,44 +196,74 @@ QToolButton:disabled {{
 }}
 
 /* ==================== Buttons ==================== */
+/* Neutral by default. Only the dialog default button and buttons marked
+   class="primary"/"success" are filled, so the main action stands out and
+   destructive actions (class="danger") are never shown as "go" green. */
 QPushButton {{
-    background-color: {button_bg};
-    color: {selection_text};
-    border: none;
-    padding: 8px 16px;
+    background-color: {surface_var};
+    color: {text_primary};
+    border: 1px solid {border};
+    padding: 5px 12px;
     border-radius: 4px;
     font-weight: 500;
-    min-height: 28px;
+    min-height: 22px;
 }}
 
 QPushButton:hover {{
-    background-color: {button_hover};
+    background-color: {hover};
+    border: 1px solid {border_focus};
 }}
 
 QPushButton:pressed {{
     background-color: {button_pressed};
+    color: {selection_text};
+}}
+
+QPushButton:checked {{
+    background-color: {hover};
+    border: 1px solid {border_focus};
 }}
 
 QPushButton:disabled {{
-    background-color: {button_disabled};
+    background-color: {disabled_bg};
     color: {text_disabled};
+    border: 1px solid {border};
 }}
 
 QPushButton:focus {{
-    border: 2px solid {border_focus};
+    border: 1px solid {border_focus};
     outline: none;
+}}
+
+/* Primary / success / dialog default button */
+QPushButton:default, QPushButton[class="primary"], QPushButton[class="success"] {{
+    background-color: {button_bg};
+    color: #FFFFFF;
+    border: 1px solid {button_bg};
+}}
+
+QPushButton:default:hover, QPushButton[class="primary"]:hover, QPushButton[class="success"]:hover {{
+    background-color: {button_hover};
+}}
+
+QPushButton:default:disabled, QPushButton[class="primary"]:disabled, QPushButton[class="success"]:disabled {{
+    background-color: {disabled_bg};
+    color: {text_disabled};
+    border: 1px solid {border};
 }}
 
 /* Danger button */
 QPushButton[class="danger"] {{
     background-color: {error};
+    color: #FFFFFF;
+    border: 1px solid {error};
 }}
 
 QPushButton[class="danger"]:hover {{
     background-color: {alarm_high};
 }}
 
-/* Secondary button */
+/* Secondary button (kept for existing callers; same as the neutral default) */
 QPushButton[class="secondary"] {{
     background-color: {surface_var};
     color: {text_primary};
@@ -233,11 +272,6 @@ QPushButton[class="secondary"] {{
 
 QPushButton[class="secondary"]:hover {{
     background-color: {hover};
-}}
-
-/* Success button */
-QPushButton[class="success"] {{
-    background-color: {success};
 }}
 
 /* ==================== Input Fields ==================== */
@@ -296,8 +330,21 @@ QComboBox::drop-down {{
 }}
 
 QComboBox::down-arrow {{
+    image: url("{chevron_down}");
     width: 12px;
     height: 12px;
+}}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url("{chevron_up}");
+    width: 10px;
+    height: 10px;
+}}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    image: url("{chevron_down}");
+    width: 10px;
+    height: 10px;
 }}
 
 QComboBox QAbstractItemView {{
@@ -343,6 +390,13 @@ QCheckBox, QRadioButton {{
     color: {text_primary};
     spacing: 8px;
     padding: 4px;
+    background-color: transparent;
+}}
+
+/* Labels sit on whatever panel/group box holds them; a solid background
+   painted grey bands across group boxes and dialogs. */
+QLabel {{
+    background-color: transparent;
 }}
 
 QCheckBox::indicator, QRadioButton::indicator {{
@@ -367,6 +421,14 @@ QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
 QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
     background-color: {primary};
     border: 2px solid {primary};
+}}
+
+QCheckBox::indicator:checked {{
+    image: url("{check_icon}");
+}}
+
+QRadioButton::indicator:checked {{
+    image: url("{radio_icon}");
 }}
 
 QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
@@ -457,7 +519,7 @@ QTreeView::branch:open:has-children:has-siblings {{
 QHeaderView::section {{
     background-color: {surface_var};
     color: {text_primary};
-    padding: 8px 12px;
+    padding: 5px 8px;
     border: none;
     border-right: 1px solid {border};
     border-bottom: 1px solid {border};

@@ -369,7 +369,7 @@ class SettingsDialog(QDialog):
         
         self.widget_padding = QSpinBox()
         self.widget_padding.setRange(2, 20)
-        self.widget_padding.setValue(8)
+        self.widget_padding.setValue(4)
         self.widget_padding.setSuffix(" px")
         spacing_layout.addRow("Widget Padding:", self.widget_padding)
         
@@ -406,20 +406,20 @@ class SettingsDialog(QDialog):
         size_layout = QFormLayout(size_group)
         
         self.button_height = QSpinBox()
-        self.button_height.setRange(24, 48)
-        self.button_height.setValue(32)
+        self.button_height.setRange(20, 48)
+        self.button_height.setValue(26)
         self.button_height.setSuffix(" px")
         size_layout.addRow("Button Height:", self.button_height)
         
         self.input_height = QSpinBox()
-        self.input_height.setRange(24, 48)
-        self.input_height.setValue(32)
+        self.input_height.setRange(20, 48)
+        self.input_height.setValue(26)
         self.input_height.setSuffix(" px")
         size_layout.addRow("Input Height:", self.input_height)
         
         self.icon_size = QSpinBox()
         self.icon_size.setRange(16, 48)
-        self.icon_size.setValue(24)
+        self.icon_size.setValue(18)
         self.icon_size.setSuffix(" px")
         size_layout.addRow("Icon Size:", self.icon_size)
         
@@ -859,13 +859,13 @@ For more details, see README.md and docs/ folder.
         self._update_color_button(self.bg_alternate, self.settings.value("bg_alternate", "#f8f9fa"))
         
         # Layout
-        self.widget_padding.setValue(int(self.settings.value("widget_padding", 8)))
+        self.widget_padding.setValue(int(self.settings.value("widget_padding", 4)))
         self.button_padding.setValue(int(self.settings.value("button_padding", 8)))
         self.border_radius.setValue(int(self.settings.value("border_radius", 4)))
         self.auto_save_layout.setChecked(self.settings.value("auto_save_layout", True, type=bool))
-        self.button_height.setValue(int(self.settings.value("button_height", 32)))
-        self.input_height.setValue(int(self.settings.value("input_height", 32)))
-        self.icon_size.setValue(int(self.settings.value("icon_size", 24)))
+        self.button_height.setValue(int(self.settings.value("button_height", 26)))
+        self.input_height.setValue(int(self.settings.value("input_height", 26)))
+        self.icon_size.setValue(int(self.settings.value("icon_size", 18)))
 
         # Copy behavior preference
         try:
@@ -1316,7 +1316,7 @@ For more details, see README.md and docs/ folder.
                 "bg_main": "#ffffff",
                 "bg_widget": "#ffffff",
                 "bg_alternate": "#f8f9fa",
-                "widget_padding": 8,
+                "widget_padding": 4,
                 "button_padding": 8,
                 "border_radius": 4
             }
@@ -1327,7 +1327,7 @@ For more details, see README.md and docs/ folder.
                 "bg_main": "#f3f3f3",
                 "bg_widget": "#ffffff",
                 "bg_alternate": "#f0f0f0",
-                "widget_padding": 12,
+                "widget_padding": 6,
                 "button_padding": 10,
                 "border_radius": 8
             }
@@ -1338,7 +1338,7 @@ For more details, see README.md and docs/ folder.
                 "bg_main": "#f2f2f7",
                 "bg_widget": "#ffffff",
                 "bg_alternate": "#e5e5ea",
-                "widget_padding": 10,
+                "widget_padding": 5,
                 "button_padding": 12,
                 "border_radius": 10
             }
@@ -1349,7 +1349,7 @@ For more details, see README.md and docs/ folder.
                 "bg_main": "#1e1e1e",
                 "bg_widget": "#2d2d2d",
                 "bg_alternate": "#252525",
-                "widget_padding": 8,
+                "widget_padding": 4,
                 "button_padding": 8,
                 "border_radius": 4
             }
@@ -1360,7 +1360,7 @@ For more details, see README.md and docs/ folder.
                 "bg_main": "#f5f6f7",
                 "bg_widget": "#ffffff",
                 "bg_alternate": "#f8f9fa",
-                "widget_padding": 8,
+                "widget_padding": 4,
                 "button_padding": 8,
                 "border_radius": 4
             }
